@@ -23,6 +23,8 @@ class SubmissionResponse(SubmissionBase):
     teacher_score: Optional[float] = None
     teacher_comment: Optional[str] = None
     final_score: Optional[float] = None
+    is_late: bool = False
+    late_penalty: float = 0
     file_attachments: Optional[str] = None
     submitted_at: Optional[datetime] = None
     reviewed_at: Optional[datetime] = None
@@ -98,6 +100,7 @@ class ScoreResponse(BaseModel):
     teacher_score: Optional[float] = None
     attendance_score: Optional[float] = None
     bonus_score: Optional[float] = None
+    late_penalty: Optional[float] = None
     final_score: Optional[float] = None
     ai_hint_count: Optional[int] = None
     total_submissions: Optional[int] = None

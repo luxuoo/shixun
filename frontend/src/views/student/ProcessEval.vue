@@ -26,6 +26,7 @@
               <n-statistic label="评价模板">
                 <template #default>
                   <n-tag type="info" size="large">{{ dashboardData.template_name || '默认模板' }}</n-tag>
+                  <n-tag v-if="dashboardData.version" type="default" size="small">v{{ dashboardData.version }}</n-tag>
                 </template>
               </n-statistic>
             </n-gi>
@@ -192,6 +193,8 @@ interface DashboardData {
   phase_scores: PhaseScore[]
   dim_scores: RadarItem[]
   template_name: string
+  snapshot_id?: number | null
+  version?: number | null
 }
 
 interface RadarItem {

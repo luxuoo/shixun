@@ -51,7 +51,7 @@ def _alembic_config():
 
 
 def _run_migrations():
-    """新库 upgrade 建表；老库 stamp 基线后补齐新增表（只建缺失、不改已有）"""
+    """新库 upgrade 建表；老库 stamp 基线后执行增量迁移"""
     from alembic import command
     from sqlalchemy import create_engine, inspect
 
@@ -66,13 +66,9 @@ def _run_migrations():
         eng.dispose()
 
     if not versioned and legacy:
-        command.stamp(cfg, "head")
-        bridge = create_engine(sync_url)
-        try:
-            Base.metadata.create_all(bind=bridge, checkfirst=True)
-        finally:
-            bridge.dispose()
-        logger.info("老库已 stamp 到 Alembic 基线并补齐新增表")
+        command.stamp(cfg, "7bff16fe11d3")
+        command.upgrade(cfg, "head")
+        logger.info("老库已标记基线并执行增量迁移")
     else:
         command.upgrade(cfg, "head")
 

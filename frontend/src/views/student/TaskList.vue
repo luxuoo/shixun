@@ -31,6 +31,7 @@
             <div class="task-meta">
               <span>{{ task.estimated_hours || '? ' }}小时</span>
               <span>{{ task.total_steps }}步</span>
+              <span v-if="task.due_at">截止 {{ formatDueAt(task.due_at) }}</span>
             </div>
           </div>
         </div>
@@ -103,6 +104,10 @@ function getDifficultyType(d: number) {
   if (d <= 2) return 'success'
   if (d <= 3) return 'warning'
   return 'error'
+}
+
+function formatDueAt(value: string) {
+  return new Date(`${value}${/[Z+]|-\d{2}:\d{2}$/.test(value) ? '' : 'Z'}`).toLocaleString()
 }
 
 async function loadTasks() {

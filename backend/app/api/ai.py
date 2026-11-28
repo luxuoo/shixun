@@ -243,7 +243,8 @@ async def score_submission(
     submission.ai_score = result["total_score"]
     submission.ai_feedback = result["feedback"]
     submission.final_score = scoring.submission_final(
-        submission.ai_score, submission.teacher_score, scoring.current_weights()
+        submission.ai_score, submission.teacher_score, scoring.current_weights(),
+        late_penalty=submission.late_penalty,
     )
     if submission.status != "reviewed":
         submission.status = "ai_scored"
@@ -292,6 +293,7 @@ async def score_submission(
             score.ai_total_score, score.teacher_score,
             score.attendance_score, score.bonus_score,
             scoring.current_weights(), score.teacher_score is not None,
+            late_penalty=score.late_penalty,
         )
         score.status = "completed"
 

@@ -7,6 +7,7 @@ from sqlalchemy import select, func, and_, delete
 from sqlalchemy.orm import selectinload
 from typing import Optional, List
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 
 from app.core.database import get_db
 from app.core.security import (
@@ -17,7 +18,7 @@ from app.models.user import User, Class
 from app.models.task import Task
 from app.models.evaluation import (
     EvalTemplate, EvalPhase, EvalIndicator,
-    EvalScorerConfig, EvalRecord, EvalSnapshot
+    EvalScorerConfig, EvalRecord, EvalSnapshot, EvalTemplateSnapshot
 )
 from app.models.submission import Submission
 from app.models.ai_log import Score, RollcallRecord, LoginRecord
@@ -134,6 +135,65 @@ async def validate_scorer_weights(db: AsyncSession, indicator_id: int) -> Weight
     )
 
 
+async def _active_snapshot_id(template: EvalTemplate) -> Optional[int]:
+    return template.active_snapshot_id if template.is_active else None
+
+
+async def _snapshot_structure(db: AsyncSession, template_id: int) -> list:
+    phases_result = await db.execute(
+        select(EvalPhase.id, EvalPhase.name, EvalPhase.weight, EvalPhase.sort_order)
+        .where(EvalPhase.template_id == template_id)
+        .order_by(EvalPhase.sort_order, EvalPhase.id)
+    )
+    phases = []
+    for phase_id, name, weight, sort_order in phases_result.all():
+        indicators_result = await db.execute(
+            select(EvalIndicator)
+            .where(EvalIndicator.phase_id == phase_id)
+            .order_by(EvalIndicator.sort_order, EvalIndicator.id)
+            .execution_options(populate_existing=True)
+        )
+        indicators = []
+        for indicator in indicators_result.scalars().all():
+            configs_result = await db.execute(
+                select(EvalScorerConfig.scorer_role, EvalScorerConfig.weight)
+                .where(EvalScorerConfig.indicator_id == indicator.id)
+                .order_by(EvalScorerConfig.id)
+            )
+            indicators.append({
+                "id": indicator.id,
+                "name": indicator.name,
+                "weight": indicator.weight,
+                "max_score": indicator.max_score,
+                "score_type": indicator.score_type,
+                "capability_dim": indicator.capability_dim,
+                "data_source": indicator.data_source,
+                "auto_collect": indicator.auto_collect,
+                "sort_order": indicator.sort_order,
+                "scorer_configs": [
+                    {"scorer_role": role, "weight": config_weight}
+                    for role, config_weight in configs_result.all()
+                ],
+            })
+        phases.append({
+            "id": phase_id,
+            "name": name,
+            "weight": weight,
+            "sort_order": sort_order,
+            "indicators": indicators,
+        })
+    return phases
+
+
+async def _calculation_structure(db: AsyncSession, template: EvalTemplate, snapshot_id: Optional[int]) -> list:
+    if snapshot_id:
+        snapshot = await db.get(EvalTemplateSnapshot, snapshot_id)
+        if not snapshot or snapshot.template_id != template.id:
+            raise HTTPException(status_code=400, detail="评价版本不存在")
+        return json.loads(snapshot.structure)
+    return await _snapshot_structure(db, template.id)
+
+
 # ==================== 评价方案模板 CRUD ====================
 @router.post("/templates")
 async def create_template(
@@ -215,6 +275,7 @@ async def list_templates(
         out.append(TemplateListResponse(
             id=t.id, name=t.name, description=t.description,
             class_id=t.class_id, is_active=t.is_active, version=t.version,
+            active_snapshot_id=t.active_snapshot_id,
             phase_count=phase_count, indicator_count=indicator_count,
             created_at=t.created_at
         ))
@@ -297,6 +358,11 @@ async def delete_template(
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
     await _require_template_access(template, current_user, db)
+    has_history = await db.execute(
+        select(EvalTemplateSnapshot.id).where(EvalTemplateSnapshot.template_id == template_id).limit(1)
+    )
+    if has_history.scalar():
+        raise HTTPException(status_code=409, detail="该方案已有发布版本和历史成绩，不能删除")
 
     # 手动删除关联记录（兼容旧数据库无 ON DELETE CASCADE 的情况）
     # 1. 删除评价记录
@@ -344,6 +410,39 @@ async def activate_template(
     if not phase_validation.valid:
         raise HTTPException(status_code=400, detail=phase_validation.message)
 
+    structure = await _snapshot_structure(db, template_id)
+    if not structure:
+        raise HTTPException(status_code=400, detail="请先添加评价阶段和指标")
+    for phase in structure:
+        indicator_validation = WeightValidation(
+            valid=abs(sum(item["weight"] for item in phase["indicators"]) - 100) < 0.01,
+            total_weight=sum(item["weight"] for item in phase["indicators"]),
+            message="指标权重校验通过",
+        )
+        if not phase["indicators"] or not indicator_validation.valid:
+            raise HTTPException(status_code=400, detail=f"阶段「{phase['name']}」的指标权重合计必须为100%")
+        for indicator in phase["indicators"]:
+            configs = indicator["scorer_configs"]
+            if configs and abs(sum(item["weight"] for item in configs) - 100) >= 0.01:
+                raise HTTPException(status_code=400, detail=f"指标「{indicator['name']}」的评分主体权重合计必须为100%")
+
+    first_activation = template.active_snapshot_id is None
+    version = 1 if first_activation else (template.version or 1) + 1
+    snapshot = EvalTemplateSnapshot(
+        template_id=template.id,
+        version=version,
+        structure=json.dumps(structure, ensure_ascii=False),
+        created_by=current_user.id,
+    )
+    db.add(snapshot)
+    await db.flush()
+    if first_activation:
+        await db.execute(
+            EvalRecord.__table__.update()
+            .where(EvalRecord.template_id == template_id, EvalRecord.snapshot_id.is_(None))
+            .values(snapshot_id=snapshot.id)
+        )
+
     # 取消同班级其他激活模板
     if template.class_id:
         others = await db.execute(
@@ -368,8 +467,36 @@ async def activate_template(
             t.is_active = False
 
     template.is_active = True
+    template.version = version
+    template.active_snapshot_id = snapshot.id
     await db.commit()
-    return {"message": "激活成功"}
+    return {"message": "激活成功", "version": version, "snapshot_id": snapshot.id}
+
+
+@router.get("/templates/{template_id}/snapshots")
+async def list_template_snapshots(
+    template_id: int,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    template = await db.get(EvalTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
+    result = await db.execute(
+        select(EvalTemplateSnapshot)
+        .where(EvalTemplateSnapshot.template_id == template_id)
+        .order_by(EvalTemplateSnapshot.version.desc())
+    )
+    return [
+        {
+            "id": item.id,
+            "version": item.version,
+            "created_at": item.created_at,
+            "is_current": item.id == template.active_snapshot_id,
+        }
+        for item in result.scalars().all()
+    ]
 
 
 @router.post("/templates/init-default", response_model=TemplateResponse)
@@ -521,6 +648,11 @@ async def delete_phase(
     indicator_ids_result = await db.execute(select(EvalIndicator.id).where(EvalIndicator.phase_id == phase_id))
     indicator_ids = [row[0] for row in indicator_ids_result]
     if indicator_ids:
+        has_records = await db.execute(
+            select(EvalRecord.id).where(EvalRecord.indicator_id.in_(indicator_ids)).limit(1)
+        )
+        if has_records.scalar():
+            raise HTTPException(status_code=409, detail="该阶段已有评价记录，不能删除；可调整权重或停用方案")
         await db.execute(delete(EvalScorerConfig).where(EvalScorerConfig.indicator_id.in_(indicator_ids)))
         await db.execute(delete(EvalRecord).where(EvalRecord.indicator_id.in_(indicator_ids)))
         await db.execute(delete(EvalIndicator).where(EvalIndicator.id.in_(indicator_ids)))
@@ -650,6 +782,11 @@ async def delete_indicator(
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
     await _require_template_access(template, current_user, db)
+    has_records = await db.execute(
+        select(EvalRecord.id).where(EvalRecord.indicator_id == indicator_id).limit(1)
+    )
+    if has_records.scalar():
+        raise HTTPException(status_code=409, detail="该指标已有评价记录，不能删除；可调整权重")
 
     # 手动删除关联记录
     await db.execute(delete(EvalScorerConfig).where(EvalScorerConfig.indicator_id == indicator_id))
@@ -753,6 +890,7 @@ async def create_record(
         student_id=data.student_id,
         indicator_id=data.indicator_id,
         template_id=data.template_id,
+        snapshot_id=await _active_snapshot_id(template),
         score=data.score,
         scorer_id=current_user.id,
         scorer_role=data.scorer_role,
@@ -803,6 +941,7 @@ async def batch_create_records(
             student_id=r.get("student_id"),
             indicator_id=data.indicator_id,
             template_id=data.template_id,
+            snapshot_id=await _active_snapshot_id(template),
             score=score,
             scorer_id=current_user.id,
             scorer_role="teacher",
@@ -917,11 +1056,13 @@ async def student_self_eval(
         raise HTTPException(status_code=400, detail="该指标未配置学生自评")
 
     # 防止重复自评：检查是否已经给该指标自评过
+    snapshot_id = await _active_snapshot_id(template)
     existing_result = await db.execute(
         select(EvalRecord).where(
             EvalRecord.student_id == current_user.id,
             EvalRecord.indicator_id == indicator_id,
             EvalRecord.template_id == template_id,
+            EvalRecord.snapshot_id == snapshot_id,
             EvalRecord.scorer_role == "self"
         ).limit(1)
     )
@@ -937,6 +1078,7 @@ async def student_self_eval(
         student_id=current_user.id,
         indicator_id=indicator_id,
         template_id=template_id,
+        snapshot_id=await _active_snapshot_id(template),
         score=score,
         scorer_id=current_user.id,
         scorer_role="self",
@@ -1006,11 +1148,13 @@ async def student_peer_eval(
         raise HTTPException(status_code=403, detail="只能评价同班同学")
 
     # 防止重复互评：检查是否已经给该同学该指标打过分
+    snapshot_id = await _active_snapshot_id(template)
     existing_result = await db.execute(
         select(EvalRecord).where(
             EvalRecord.student_id == target_student_id,
             EvalRecord.indicator_id == indicator_id,
             EvalRecord.template_id == template_id,
+            EvalRecord.snapshot_id == snapshot_id,
             EvalRecord.scorer_id == current_user.id,
             EvalRecord.scorer_role == "peer"
         ).limit(1)
@@ -1027,6 +1171,7 @@ async def student_peer_eval(
         student_id=target_student_id,
         indicator_id=indicator_id,
         template_id=template_id,
+        snapshot_id=await _active_snapshot_id(template),
         score=score,
         scorer_id=current_user.id,
         scorer_role="peer",
@@ -1155,6 +1300,7 @@ async def auto_collect(
 
     collected_count = 0
 
+    snapshot_id = await _active_snapshot_id(template)
     for student in students:
         for phase in template.phases:
             for indicator in phase.indicators:
@@ -1166,7 +1312,8 @@ async def auto_collect(
                     select(EvalRecord).where(
                         EvalRecord.student_id == student.id,
                         EvalRecord.indicator_id == indicator.id,
-                        EvalRecord.template_id == template_id
+                        EvalRecord.template_id == template_id,
+                        EvalRecord.snapshot_id == snapshot_id
                     ).order_by(EvalRecord.created_at.desc()).limit(1)
                 )
                 existing_record = existing.scalar_one_or_none()
@@ -1246,6 +1393,7 @@ async def auto_collect(
                             student_id=student.id,
                             indicator_id=indicator.id,
                             template_id=template_id,
+                            snapshot_id=await _active_snapshot_id(template),
                             score=score,
                             scorer_role=scorer_role,
                             evidence_type=evidence_type,
@@ -1262,22 +1410,44 @@ async def auto_collect(
 async def calculate_student_score(
     db: AsyncSession,
     student_id: int,
-    template_id: int
+    template_id: int,
+    snapshot_id: Optional[int] = None,
 ) -> dict:
-    """计算学生的过程性评价总分及各维度得分"""
-    # 获取模板结构
-    result = await db.execute(
-        select(EvalTemplate)
-        .where(EvalTemplate.id == template_id)
-        .options(
-            selectinload(EvalTemplate.phases)
-            .selectinload(EvalPhase.indicators)
-            .selectinload(EvalIndicator.scorer_configs)
-        )
-    )
+    """按学生最近使用的评价版本计算总分及各维度得分"""
+    result = await db.execute(select(EvalTemplate).where(EvalTemplate.id == template_id))
     template = result.scalar_one_or_none()
     if not template:
         return None
+
+    if snapshot_id is None:
+        latest = await db.execute(
+            select(EvalRecord.snapshot_id)
+            .where(EvalRecord.student_id == student_id, EvalRecord.template_id == template_id)
+            .order_by(EvalRecord.created_at.desc(), EvalRecord.id.desc())
+            .limit(1)
+        )
+        snapshot_id = latest.scalar()
+        if snapshot_id is None:
+            snapshot_id = template.active_snapshot_id
+
+    structure = await _calculation_structure(db, template, snapshot_id)
+    phases = [
+        SimpleNamespace(
+            id=phase["id"],
+            name=phase["name"],
+            weight=phase["weight"],
+            indicators=[
+                SimpleNamespace(
+                    **{key: value for key, value in indicator.items() if key != "scorer_configs"},
+                    scorer_configs=[
+                        SimpleNamespace(**config) for config in indicator["scorer_configs"]
+                    ],
+                )
+                for indicator in phase["indicators"]
+            ],
+        )
+        for phase in structure
+    ]
 
     phase_scores = []
     dim_scores_map = {
@@ -1285,7 +1455,7 @@ async def calculate_student_score(
     }
     total_score = 0
 
-    for phase in template.phases:
+    for phase in phases:
         phase_total = 0
         phase_weight_sum = 0
         indicator_details = []
@@ -1296,7 +1466,8 @@ async def calculate_student_score(
                 select(EvalRecord).where(
                     EvalRecord.student_id == student_id,
                     EvalRecord.indicator_id == indicator.id,
-                    EvalRecord.template_id == template_id
+                    EvalRecord.template_id == template_id,
+                    EvalRecord.snapshot_id == snapshot_id
                 )
             )
             records = records_result.scalars().all()
@@ -1374,8 +1545,14 @@ async def calculate_student_score(
             count=len(scores)
         ))
 
+    version = None
+    if snapshot_id:
+        snapshot = await db.get(EvalTemplateSnapshot, snapshot_id)
+        version = snapshot.version if snapshot else None
     return {
         "total_score": round(total_score, 1),
+        "snapshot_id": snapshot_id,
+        "version": version,
         "phase_scores": phase_scores,
         "dim_scores": dim_score_items
     }
@@ -1431,6 +1608,7 @@ async def get_student_dashboard(
         select(EvalSnapshot).where(
             EvalSnapshot.student_id == student_id,
             EvalSnapshot.template_id == template_id,
+            EvalSnapshot.snapshot_id == calc_result["snapshot_id"],
             EvalSnapshot.snapshot_date >= today_start
         ).limit(1)
     )
@@ -1443,6 +1621,7 @@ async def get_student_dashboard(
         snapshot = EvalSnapshot(
             student_id=student_id,
             template_id=template_id,
+            snapshot_id=calc_result["snapshot_id"],
             total_score=calc_result["total_score"],
             phase_scores=json.dumps({p.phase_name: p.score for p in calc_result["phase_scores"]}),
             dim_scores=json.dumps({d.dimension: d.score for d in calc_result["dim_scores"]})
@@ -1456,6 +1635,8 @@ async def get_student_dashboard(
         template_id=template_id,
         template_name=template.name,
         total_score=calc_result["total_score"],
+        snapshot_id=calc_result["snapshot_id"],
+        version=calc_result["version"],
         phase_scores=calc_result["phase_scores"],
         dim_scores=calc_result["dim_scores"],
         snapshot_date=snapshot.snapshot_date

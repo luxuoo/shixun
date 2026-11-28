@@ -1,5 +1,5 @@
 """过程性评价数据模型"""
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Float, Boolean, Text
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Float, Boolean, Text, UniqueConstraint
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.core.database import Base
@@ -15,6 +15,7 @@ class EvalTemplate(Base):
     class_id = Column(Integer, ForeignKey("classes.id"), nullable=True)
     is_active = Column(Boolean, default=False)
     version = Column(Integer, default=1)
+    active_snapshot_id = Column(Integer, nullable=True)
     created_by = Column(Integer, ForeignKey("users.id"))
     created_at = Column(DateTime, server_default=func.now())
     updated_at = Column(DateTime, server_default=func.now(), onupdate=func.now())
@@ -76,6 +77,19 @@ class EvalScorerConfig(Base):
     indicator = relationship("EvalIndicator", back_populates="scorer_configs")
 
 
+class EvalTemplateSnapshot(Base):
+    """评价方案激活时固化的不可变结构版本"""
+    __tablename__ = "eval_template_snapshots"
+    __table_args__ = (UniqueConstraint("template_id", "version", name="uq_eval_snapshot_template_version"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    template_id = Column(Integer, ForeignKey("eval_templates.id", ondelete="CASCADE"), nullable=False)
+    version = Column(Integer, nullable=False)
+    structure = Column(Text, nullable=False)
+    created_by = Column(Integer, ForeignKey("users.id"))
+    created_at = Column(DateTime, server_default=func.now())
+
+
 class EvalRecord(Base):
     """评价记录 — 每条得分可溯源"""
     __tablename__ = "eval_records"
@@ -84,6 +98,7 @@ class EvalRecord(Base):
     student_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     indicator_id = Column(Integer, ForeignKey("eval_indicators.id", ondelete="CASCADE"), nullable=False)
     template_id = Column(Integer, ForeignKey("eval_templates.id", ondelete="CASCADE"), nullable=False)
+    snapshot_id = Column(Integer, ForeignKey("eval_template_snapshots.id", ondelete="CASCADE"), nullable=True)
     score = Column(Float, nullable=True)  # 得分
     scorer_id = Column(Integer, ForeignKey("users.id"), nullable=True)  # 评分人
     scorer_role = Column(String(20), nullable=True)  # student/teacher/mentor/peer/system
@@ -105,6 +120,7 @@ class EvalSnapshot(Base):
     id = Column(Integer, primary_key=True, autoincrement=True)
     student_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     template_id = Column(Integer, ForeignKey("eval_templates.id"), nullable=False)
+    snapshot_id = Column(Integer, ForeignKey("eval_template_snapshots.id", ondelete="CASCADE"), nullable=True)
     total_score = Column(Float)
     phase_scores = Column(Text)  # JSON: {"课前": 85, "课中": 90, "课后": 88}
     dim_scores = Column(Text)  # JSON: {"knowledge": 85, "skill": 90, "quality": 88, "innovation": 75}

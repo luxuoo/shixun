@@ -62,6 +62,9 @@
           <n-tag :type="currentTemplate.is_active ? 'success' : 'default'" size="small">
             {{ currentTemplate.is_active ? '已激活' : '未激活' }}
           </n-tag>
+          <n-tag v-if="currentTemplate.active_snapshot_id" type="info" size="small">
+            发布版本 v{{ currentTemplate.version }}
+          </n-tag>
           <span v-if="currentTemplate.description">{{ currentTemplate.description }}</span>
         </n-space>
       </div>
@@ -741,8 +744,8 @@ async function handleCreateTemplate() {
 async function handleActivateTemplate() {
   if (!selectedTemplateId.value) return
   try {
-    await evalApi.activateTemplate(selectedTemplateId.value)
-    message.success('模板已激活')
+    const result = await evalApi.activateTemplate(selectedTemplateId.value) as any
+    message.success(`模板已激活并发布为 v${result.version}，历史成绩将保留在原版本`)
     await loadTemplates()
     await loadTemplateDetail(selectedTemplateId.value)
   } catch (e: any) {

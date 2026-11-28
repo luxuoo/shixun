@@ -35,6 +35,7 @@ class Score(Base):
     teacher_score = Column(Float)  # 老师评分
     attendance_score = Column(Float, default=0)  # 出勤加分
     bonus_score = Column(Float, default=0)  # 其他加分
+    late_penalty = Column(Float, default=0)  # 任务内迟交扣分，取提交策略最大值
     final_score = Column(Float)  # 最终综合评分
     ai_hint_count = Column(Integer)  # AI 提示使用次数
     total_submissions = Column(Integer)  # 总提交次数

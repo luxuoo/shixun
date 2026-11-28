@@ -14,6 +14,9 @@ class Task(Base):
     difficulty = Column(Integer, default=1)  # 1-5
     total_steps = Column(Integer, nullable=False)
     estimated_hours = Column(Float)
+    due_at = Column(DateTime)
+    allow_late = Column(Boolean, default=True)
+    late_penalty = Column(Float, default=10)  # 迟交扣分百分比 0-100
     cover_image = Column(String(255))
     is_active = Column(Boolean, default=True)
     created_by = Column(Integer, ForeignKey("users.id"))

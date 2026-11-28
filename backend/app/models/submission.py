@@ -1,4 +1,4 @@
-from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Float, Text
+from sqlalchemy import Column, Integer, String, DateTime, ForeignKey, Float, Text, Boolean
 from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 from app.core.database import Base
@@ -19,6 +19,8 @@ class Submission(Base):
     teacher_score = Column(Float)
     teacher_comment = Column(Text)
     final_score = Column(Float)
+    is_late = Column(Boolean, default=False)
+    late_penalty = Column(Float, default=0)  # 提交时固化的迟交扣分百分比
     file_attachments = Column(Text)  # JSON: 附件列表
     submitted_at = Column(DateTime, server_default=func.now())
     reviewed_at = Column(DateTime)

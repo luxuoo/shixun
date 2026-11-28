@@ -123,6 +123,7 @@ def calc_final_score(score) -> float:
         score.ai_total_score, score.teacher_score,
         score.attendance_score, score.bonus_score,
         scoring.current_weights(), score.teacher_score is not None,
+        late_penalty=score.late_penalty,
     )
 
 
@@ -305,6 +306,7 @@ async def get_student_detail(
             "breakdown": scoring.task_breakdown(
                 s.ai_total_score, s.teacher_score, s.attendance_score, s.bonus_score,
                 scoring.current_weights(), s.teacher_score is not None,
+                late_penalty=s.late_penalty,
             ),
             "ai_hint_count": s.ai_hint_count,
             "total_submissions": s.total_submissions,
@@ -398,7 +400,8 @@ async def review_submission(
 
     # 提交级最终分：AI 与教师按配置比例加权（不再写死 60/40）
     submission.final_score = scoring.submission_final(
-        submission.ai_score, review_data.teacher_score, scoring.current_weights()
+        submission.ai_score, review_data.teacher_score, scoring.current_weights(),
+        late_penalty=submission.late_penalty,
     )
 
     # 更新评分记录
@@ -626,7 +629,8 @@ async def batch_score_submissions(
         submission.status = "reviewed"
         submission.reviewed_at = datetime.now(timezone.utc)
         submission.final_score = scoring.submission_final(
-            submission.ai_score, teacher_score, scoring.current_weights()
+            submission.ai_score, teacher_score, scoring.current_weights(),
+            late_penalty=submission.late_penalty,
         )
 
         # 更新评分记录

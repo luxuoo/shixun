@@ -55,23 +55,40 @@ def current_weights() -> dict:
     return normalize_weights(_system_settings.get("grade_weights", DEFAULT_GRADE_WEIGHTS))
 
 
-def submission_final(ai: Optional[float], teacher: Optional[float], w: dict) -> Optional[float]:
-    """提交级：AI 与教师按 ai:teacher 比例加权"""
+def submission_final(
+    ai: Optional[float],
+    teacher: Optional[float],
+    w: dict,
+    late_penalty: float = 0,
+) -> Optional[float]:
+    """提交级：AI 与教师按 ai:teacher 比例加权，再按提交时固化比例扣分"""
     if ai is None and teacher is None:
         return None
     if teacher is None:
-        return round(min(100.0, ai), 1)
-    if ai is None:
-        return round(min(100.0, teacher), 1)
-    wa, wt = w["ai"], w["teacher"]
-    total = wa + wt
-    if total <= 0:
-        return round(min(100.0, (ai + teacher) / 2), 1)
-    return round(min(100.0, ai * wa / total + teacher * wt / total), 1)
+        base = min(100.0, ai)
+    elif ai is None:
+        base = min(100.0, teacher)
+    else:
+        wa, wt = w["ai"], w["teacher"]
+        total = wa + wt
+        if total <= 0:
+            base = min(100.0, (ai + teacher) / 2)
+        else:
+            base = min(100.0, ai * wa / total + teacher * wt / total)
+    penalty = max(0, min(100, late_penalty or 0))
+    return round(base * (1 - penalty / 100), 1)
 
 
-def task_final(ai, teacher, attendance, bonus, w: dict, teacher_reviewed: bool) -> float:
-    """任务级：三项加权 + 加分累加，封顶 100"""
+def task_final(
+    ai,
+    teacher,
+    attendance,
+    bonus,
+    w: dict,
+    teacher_reviewed: bool,
+    late_penalty: float = 0,
+) -> float:
+    """任务级：三项加权 + 加分累加，再按任务内最高迟交比例扣分"""
     ai = ai or 0
     attendance = attendance or 0
     bonus = bonus or 0
@@ -81,10 +98,13 @@ def task_final(ai, teacher, attendance, bonus, w: dict, teacher_reviewed: bool) 
     else:
         wa, wt, teacher = wa + wt, 0, 0
     weighted = ai * wa / 100 + teacher * wt / 100 + attendance * watt / 100
-    return round(min(100.0, weighted + bonus), 1)
+    penalty = max(0, min(100, late_penalty or 0))
+    return round(min(100.0, (weighted + bonus) * (1 - penalty / 100)), 1)
 
 
-def task_breakdown(ai, teacher, attendance, bonus, w: dict, teacher_reviewed: bool) -> dict:
+def task_breakdown(
+    ai, teacher, attendance, bonus, w: dict, teacher_reviewed: bool, late_penalty: float = 0
+) -> dict:
     """返回可读的成绩构成，供前端展示「这个分是怎么算出来的」"""
     ai = ai or 0
     attendance = attendance or 0
@@ -101,11 +121,12 @@ def task_breakdown(ai, teacher, attendance, bonus, w: dict, teacher_reviewed: bo
         {"key": "attendance", "label": LABELS["attendance"], "weight": watt,
          "raw": round(attendance, 1), "contribution": round(attendance * watt / 100, 1)},
     ]
-    final = task_final(ai, teacher, attendance, bonus, w, teacher_reviewed)
+    final = task_final(ai, teacher, attendance, bonus, w, teacher_reviewed, late_penalty)
     return {
         "weights": {k: w[k] for k in WEIGHT_KEYS},
         "teacher_reviewed": teacher_reviewed,
         "components": components,
         "bonus": round(bonus, 1),
+        "late_penalty": round(max(0, min(100, late_penalty or 0)), 1),
         "final": final,
     }

@@ -231,6 +231,8 @@ export const evalApi = {
     api.delete(`/evaluation/templates/${id}`),
   activateTemplate: (id: number) =>
     api.post(`/evaluation/templates/${id}/activate`),
+  getTemplateSnapshots: (id: number) =>
+    api.get(`/evaluation/templates/${id}/snapshots`),
   initDefaultTemplate: (classId?: number) =>
     api.post('/evaluation/templates/init-default', null, { params: classId ? { class_id: classId } : {} }),
   checkTemplateWeights: (templateId: number) =>

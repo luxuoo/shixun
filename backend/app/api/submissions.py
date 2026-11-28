@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
@@ -69,7 +70,8 @@ async def _auto_score_background(
             submission.ai_score = ai_result["total_score"]
             submission.ai_feedback = ai_result["feedback"]
             submission.final_score = scoring.submission_final(
-                submission.ai_score, submission.teacher_score, scoring.current_weights()
+                submission.ai_score, submission.teacher_score, scoring.current_weights(),
+                late_penalty=submission.late_penalty,
             )
             if submission.status != "reviewed":
                 submission.status = "ai_scored"
@@ -111,6 +113,7 @@ async def _auto_score_background(
                     score.ai_total_score, score.teacher_score,
                     score.attendance_score, score.bonus_score,
                     scoring.current_weights(), score.teacher_score is not None,
+                    late_penalty=score.late_penalty,
                 )
                 score.status = "completed"
 
@@ -188,7 +191,8 @@ async def rescore_submission(
     sub.ai_score = ai_result["total_score"]
     sub.ai_feedback = ai_result["feedback"]
     sub.final_score = scoring.submission_final(
-        sub.ai_score, sub.teacher_score, scoring.current_weights()
+        sub.ai_score, sub.teacher_score, scoring.current_weights(),
+        late_penalty=sub.late_penalty,
     )
     if sub.status != "reviewed":
         sub.status = "ai_scored"
@@ -212,6 +216,7 @@ async def rescore_submission(
             score.ai_total_score, score.teacher_score,
             score.attendance_score, score.bonus_score,
             scoring.current_weights(), score.teacher_score is not None,
+            late_penalty=score.late_penalty,
         )
 
     await db.commit()
@@ -264,6 +269,12 @@ async def create_submission(
                 detail=f"本步骤最多只能提交 {submission_limit} 次"
             )
 
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    is_late = task.due_at is not None and now > task.due_at
+    late_penalty = float(task.late_penalty or 0) if is_late else 0.0
+    if is_late and not task.allow_late:
+        raise HTTPException(status_code=403, detail="已超过任务截止时间，不允许提交")
+
     # 创建提交记录
     submission = Submission(
         user_id=current_user.id,
@@ -271,6 +282,8 @@ async def create_submission(
         step_id=submission_data.step_id,
         code=submission_data.code,
         language=submission_data.language,
+        is_late=is_late,
+        late_penalty=late_penalty,
         file_attachments=str(submission_data.file_attachments) if submission_data.file_attachments else None
     )
     db.add(submission)
@@ -300,11 +313,13 @@ async def create_submission(
             task_id=submission_data.task_id,
             total_submissions=1,
             attendance_score=attendance,
-            rollcall_count=rollcall_count
+            rollcall_count=rollcall_count,
+            late_penalty=late_penalty,
         )
         db.add(score)
     else:
         score.total_submissions = (score.total_submissions or 0) + 1
+        score.late_penalty = max(score.late_penalty or 0, late_penalty)
     await db.commit()
 
     # 后台自动 AI 评分（不阻塞响应，受设置控制）
@@ -392,6 +407,7 @@ async def get_my_scores(
                 score.ai_total_score, score.teacher_score,
                 score.attendance_score, score.bonus_score,
                 scoring.current_weights(), score.teacher_score is not None,
+                late_penalty=score.late_penalty,
             ),
             user_name=current_user.name,
             username=current_user.username,

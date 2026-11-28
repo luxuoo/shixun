@@ -118,6 +118,21 @@
               <n-input-number v-model:value="formData.estimated_hours" :min="0.5" :max="100" :step="0.5" />
             </n-form-item>
           </n-gi>
+          <n-gi :span="2">
+            <n-form-item label="截止时间" path="due_at">
+              <n-date-picker v-model:formatted-value="formData.due_at" type="datetime" clearable style="width: 100%" />
+            </n-form-item>
+          </n-gi>
+          <n-gi>
+            <n-form-item label="允许迟交">
+              <n-switch v-model:value="formData.allow_late" />
+            </n-form-item>
+          </n-gi>
+          <n-gi>
+            <n-form-item label="迟交扣分 (%)" path="late_penalty">
+              <n-input-number v-model:value="formData.late_penalty" :min="0" :max="100" :disabled="!formData.allow_late" />
+            </n-form-item>
+          </n-gi>
         </n-grid>
       </n-form>
       <template #footer>
@@ -220,7 +235,10 @@ const formData = ref({
   category: null as string | null,
   difficulty: 1,
   total_steps: 5,
-  estimated_hours: 4
+  estimated_hours: 4,
+  due_at: null as string | null,
+  allow_late: true,
+  late_penalty: 10
 })
 
 const stepFormData = ref({
@@ -292,9 +310,24 @@ const previewStepColumns = [
   { title: '要求', key: 'requirements', ellipsis: { tooltip: true } }
 ]
 
+function toLocalDateTime(value?: string | null) {
+  if (!value) return null
+  const date = new Date(/(Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`)
+  if (Number.isNaN(date.getTime())) return null
+  const local = new Date(date.getTime() - date.getTimezoneOffset() * 60000)
+  return local.toISOString().slice(0, 16)
+}
+
+function taskPayload() {
+  return {
+    ...formData.value,
+    due_at: formData.value.due_at ? new Date(formData.value.due_at).toISOString() : null
+  }
+}
+
 function openCreateTask() {
   editingTask.value = null
-  formData.value = { title: '', description: '', category: null, difficulty: 1, total_steps: 5, estimated_hours: 4 }
+  formData.value = { title: '', description: '', category: null, difficulty: 1, total_steps: 5, estimated_hours: 4, due_at: null, allow_late: true, late_penalty: 10 }
   showTaskModal.value = true
 }
 
@@ -306,7 +339,7 @@ function openAiDecompose() {
 
 function openEditTask(task: any) {
   editingTask.value = task
-  formData.value = { title: task.title, description: task.description || '', category: task.category, difficulty: task.difficulty, total_steps: task.total_steps, estimated_hours: task.estimated_hours || 4 }
+  formData.value = { title: task.title, description: task.description || '', category: task.category, difficulty: task.difficulty, total_steps: task.total_steps, estimated_hours: task.estimated_hours || 4, due_at: toLocalDateTime(task.due_at), allow_late: task.allow_late !== false, late_penalty: task.late_penalty ?? 10 }
   showTaskModal.value = true
 }
 
@@ -388,10 +421,10 @@ async function handleSaveTask() {
     await formRef.value?.validate()
     saveLoading.value = true
     if (editingTask.value) {
-      await taskApi.update(editingTask.value.id, formData.value)
+      await taskApi.update(editingTask.value.id, taskPayload())
       message.success('任务更新成功')
     } else {
-      await taskApi.create(formData.value)
+      await taskApi.create(taskPayload())
       message.success('任务创建成功')
     }
     showTaskModal.value = false

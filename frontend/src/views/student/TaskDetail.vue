@@ -15,6 +15,9 @@
               <n-statistic label="总步骤" :value="task.total_steps" />
               <n-statistic label="预计时长" :value="task.estimated_hours || '未知'" suffix="小时" />
               <n-statistic label="当前进度" :value="currentStep" :suffix="`/ ${task.total_steps}`" />
+              <n-tag v-if="task.due_at" :type="submissionClosed ? 'error' : isOverdue ? 'warning' : 'default'">
+                截止 {{ formatDueAt(task.due_at) }}{{ submissionClosed ? ' · 不允许迟交' : isOverdue ? ` · 迟交扣 ${task.late_penalty}%` : '' }}
+              </n-tag>
             </n-space>
           </div>
         </div>
@@ -84,8 +87,8 @@
                 <n-button type="info" @click="openAiChat" :disabled="!aiChatEnabled" :title="aiChatEnabled ? '打开 AI 助手' : 'AI 对话功能已被管理员禁用'" size="small">
                   AI 助手
                 </n-button>
-                <n-button type="primary" @click="submitCode" :loading="submitting" size="small">
-                  提交代码
+                <n-button type="primary" @click="submitCode" :loading="submitting" :disabled="submissionClosed" size="small">
+                  {{ submissionClosed ? '已截止' : '提交代码' }}
                 </n-button>
               </n-space>
             </div>
@@ -164,7 +167,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, onBeforeUnmount, nextTick, h } from 'vue'
+import { ref, computed, onMounted, onBeforeUnmount, nextTick, h } from 'vue'
 import { useRoute } from 'vue-router'
 import { useMessage } from 'naive-ui'
 import { NButton, NTag } from 'naive-ui'
@@ -188,6 +191,11 @@ const aiChatEnabled = ref(true)
 const isMobile = ref(window.innerWidth <= 768)
 
 const task = ref<any>({})
+const isOverdue = computed(() => !!task.value.due_at && Date.now() > new Date(`${task.value.due_at}${/[Z+]|-\d{2}:\d{2}$/.test(task.value.due_at) ? '' : 'Z'}`).getTime())
+const submissionClosed = computed(() => isOverdue.value && task.value.allow_late === false)
+function formatDueAt(value: string) {
+  return new Date(`${value}${/[Z+]|-\d{2}:\d{2}$/.test(value) ? '' : 'Z'}`).toLocaleString()
+}
 const steps = ref<any[]>([])
 const currentStep = ref(1)
 const currentStepData = ref<any>(null)
@@ -239,6 +247,7 @@ const submissionColumns = [
   },
   { title: 'AI评分', key: 'ai_score', width: 80, render: (row: any) => row.ai_score != null ? `${row.ai_score}分` : '-' },
   { title: '老师评分', key: 'teacher_score', width: 90, render: (row: any) => row.teacher_score != null ? `${row.teacher_score}分` : '-' },
+  { title: '迟交扣分', key: 'late_penalty', width: 90, render: (row: any) => row.is_late ? `${row.late_penalty}%` : '-' },
   { title: '最终分数', key: 'final_score', width: 90, render: (row: any) => row.final_score != null ? `${row.final_score}分` : '-' },
   {
     title: '操作', key: 'actions', width: 90,

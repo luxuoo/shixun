@@ -159,6 +159,7 @@ class TemplateResponse(TemplateBase):
     id: int
     is_active: bool
     version: int
+    active_snapshot_id: Optional[int] = None
     created_by: Optional[int] = None
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
@@ -175,6 +176,7 @@ class TemplateListResponse(BaseModel):
     class_id: Optional[int] = None
     is_active: bool
     version: int
+    active_snapshot_id: Optional[int] = None
     phase_count: Optional[int] = 0
     indicator_count: Optional[int] = 0
     created_at: Optional[datetime] = None
@@ -208,6 +210,7 @@ class RecordBatchCreate(BaseModel):
 
 class RecordResponse(RecordBase):
     id: int
+    snapshot_id: Optional[int] = None
     scorer_id: Optional[int] = None
     created_at: Optional[datetime] = None
     # 关联信息
@@ -243,6 +246,8 @@ class StudentDashboard(BaseModel):
     template_id: int
     template_name: str
     total_score: float
+    snapshot_id: Optional[int] = None
+    version: Optional[int] = None
     phase_scores: List[PhaseScoreItem]
     dim_scores: List[DimScoreItem]
     snapshot_date: Optional[datetime] = None
