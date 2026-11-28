@@ -1,5 +1,6 @@
 """过程性评价 API"""
 import json
+import math
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, and_, delete
@@ -8,7 +9,10 @@ from typing import Optional, List
 from datetime import datetime, timedelta
 
 from app.core.database import get_db
-from app.core.security import get_current_user, get_current_teacher, get_current_admin
+from app.core.security import (
+    get_current_user, get_current_teacher, get_current_admin,
+    require_class_access, require_student_access,
+)
 from app.models.user import User, Class
 from app.models.task import Task
 from app.models.evaluation import (
@@ -30,6 +34,50 @@ from app.schemas.evaluation import (
 )
 
 router = APIRouter(prefix="/api/evaluation", tags=["过程性评价"])
+
+
+async def _require_template_access(
+    template: EvalTemplate,
+    current_user: User,
+    db: AsyncSession,
+):
+    if current_user.role == "admin":
+        return
+    if current_user.role == "student":
+        if template.class_id is not None and template.class_id != current_user.class_id:
+            raise HTTPException(status_code=403, detail="无权访问该评价方案")
+        return
+    if current_user.role == "teacher":
+        if template.class_id is not None:
+            await require_class_access(template.class_id, current_user, db)
+        return
+    raise HTTPException(status_code=403, detail="权限不足")
+
+
+async def _require_record_target(
+    template: EvalTemplate,
+    student_id: int,
+    current_user: User,
+    db: AsyncSession,
+):
+    student = await db.get(User, student_id)
+    if not student or student.role != "student":
+        raise HTTPException(status_code=404, detail="学生不存在")
+    await require_student_access(student_id, current_user, db)
+    if template.class_id is not None and student.class_id != template.class_id:
+        raise HTTPException(status_code=403, detail="学生不属于该评价方案班级")
+
+
+def _validate_indicator_score(score, indicator: EvalIndicator) -> float:
+    max_score = indicator.max_score if indicator.max_score is not None else 100
+    if (
+        isinstance(score, bool)
+        or not isinstance(score, (int, float))
+        or not math.isfinite(score)
+        or not 0 <= score <= max_score
+    ):
+        raise HTTPException(status_code=400, detail=f"评分必须是 0 到 {max_score:g} 之间的数值")
+    return float(score)
 
 
 async def _run_ai(coro):
@@ -94,6 +142,8 @@ async def create_template(
     current_user: User = Depends(get_current_teacher)
 ):
     """创建评价方案模板"""
+    if data.class_id is not None:
+        await require_class_access(data.class_id, current_user, db)
     template = EvalTemplate(
         name=data.name,
         description=data.description,
@@ -125,7 +175,20 @@ async def list_templates(
 ):
     """获取评价方案模板列表"""
     query = select(EvalTemplate)
+    if current_user.role == "student":
+        query = query.where(
+            (EvalTemplate.class_id == current_user.class_id) | (EvalTemplate.class_id.is_(None))
+        )
+    elif current_user.role == "teacher":
+        managed_class_ids = select(Class.id).where(Class.teacher_id == current_user.id)
+        query = query.where(
+            (EvalTemplate.class_id.in_(managed_class_ids)) | (EvalTemplate.class_id.is_(None))
+        )
     if class_id:
+        if current_user.role == "student" and class_id != current_user.class_id:
+            raise HTTPException(status_code=403, detail="无权访问该班级")
+        if current_user.role in {"teacher", "admin"}:
+            await require_class_access(class_id, current_user, db)
         # 返回该班级的模板 + 全局模板（class_id 为 None）
         query = query.where(
             (EvalTemplate.class_id == class_id) | (EvalTemplate.class_id.is_(None))
@@ -177,6 +240,7 @@ async def get_template(
     template = result.scalar_one_or_none()
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
     return template
 
 
@@ -200,6 +264,9 @@ async def update_template(
     template = result.scalar_one_or_none()
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
+    if data.class_id is not None and data.class_id != template.class_id:
+        await require_class_access(data.class_id, current_user, db)
 
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(template, field, value)
@@ -229,6 +296,7 @@ async def delete_template(
     template = result.scalar_one_or_none()
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     # 手动删除关联记录（兼容旧数据库无 ON DELETE CASCADE 的情况）
     # 1. 删除评价记录
@@ -269,6 +337,7 @@ async def activate_template(
     template = result.scalar_one_or_none()
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     # 校验权重
     phase_validation = await validate_phase_weights(db, template_id)
@@ -310,6 +379,8 @@ async def init_default_template(
     current_user: User = Depends(get_current_teacher)
 ):
     """初始化默认评价模板（课前20%+课中60%+课后20%）"""
+    if class_id is not None:
+        await require_class_access(class_id, current_user, db)
     template = EvalTemplate(
         name="默认过程性评价方案",
         description="基于教学实施报告的默认评价体系，包含课前/课中/课后三阶段",
@@ -380,8 +451,10 @@ async def create_phase(
     """添加评价阶段"""
     # 检查模板存在
     result = await db.execute(select(EvalTemplate).where(EvalTemplate.id == template_id))
-    if not result.scalar_one_or_none():
+    template = result.scalar_one_or_none()
+    if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     phase = EvalPhase(
         template_id=template_id,
@@ -411,6 +484,10 @@ async def update_phase(
     phase = result.scalar_one_or_none()
     if not phase:
         raise HTTPException(status_code=404, detail="阶段不存在")
+    template = await db.get(EvalTemplate, phase.template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(phase, field, value)
@@ -435,6 +512,10 @@ async def delete_phase(
     phase = result.scalar_one_or_none()
     if not phase:
         raise HTTPException(status_code=404, detail="阶段不存在")
+    template = await db.get(EvalTemplate, phase.template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     # 手动删除关联记录
     indicator_ids_result = await db.execute(select(EvalIndicator.id).where(EvalIndicator.phase_id == phase_id))
@@ -456,6 +537,10 @@ async def check_template_weights(
     current_user: User = Depends(get_current_user)
 ):
     """校验模板权重"""
+    template = await db.get(EvalTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
     return await validate_phase_weights(db, template_id)
 
 
@@ -469,8 +554,13 @@ async def create_indicator(
 ):
     """添加评价指标"""
     result = await db.execute(select(EvalPhase).where(EvalPhase.id == phase_id))
-    if not result.scalar_one_or_none():
+    phase = result.scalar_one_or_none()
+    if not phase:
         raise HTTPException(status_code=404, detail="阶段不存在")
+    template = await db.get(EvalTemplate, phase.template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     indicator = EvalIndicator(
         phase_id=phase_id,
@@ -524,6 +614,11 @@ async def update_indicator(
     indicator = result.scalar_one_or_none()
     if not indicator:
         raise HTTPException(status_code=404, detail="指标不存在")
+    phase = await db.get(EvalPhase, indicator.phase_id)
+    template = await db.get(EvalTemplate, phase.template_id) if phase else None
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     for field, value in data.model_dump(exclude_unset=True).items():
         setattr(indicator, field, value)
@@ -550,6 +645,11 @@ async def delete_indicator(
     indicator = result.scalar_one_or_none()
     if not indicator:
         raise HTTPException(status_code=404, detail="指标不存在")
+    phase = await db.get(EvalPhase, indicator.phase_id)
+    template = await db.get(EvalTemplate, phase.template_id) if phase else None
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     # 手动删除关联记录
     await db.execute(delete(EvalScorerConfig).where(EvalScorerConfig.indicator_id == indicator_id))
@@ -567,6 +667,13 @@ async def check_indicator_weights(
     current_user: User = Depends(get_current_user)
 ):
     """校验阶段内指标权重"""
+    phase = await db.get(EvalPhase, phase_id)
+    if not phase:
+        raise HTTPException(status_code=404, detail="阶段不存在")
+    template = await db.get(EvalTemplate, phase.template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
     return await validate_indicator_weights(db, phase_id)
 
 
@@ -580,8 +687,14 @@ async def add_scorer_config(
 ):
     """添加评分主体配置"""
     result = await db.execute(select(EvalIndicator).where(EvalIndicator.id == indicator_id))
-    if not result.scalar_one_or_none():
+    indicator = result.scalar_one_or_none()
+    if not indicator:
         raise HTTPException(status_code=404, detail="指标不存在")
+    phase = await db.get(EvalPhase, indicator.phase_id)
+    template = await db.get(EvalTemplate, phase.template_id) if phase else None
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     scorer = EvalScorerConfig(
         indicator_id=indicator_id,
@@ -605,6 +718,12 @@ async def delete_scorer_config(
     scorer = result.scalar_one_or_none()
     if not scorer:
         raise HTTPException(status_code=404, detail="评分主体配置不存在")
+    indicator = await db.get(EvalIndicator, scorer.indicator_id)
+    phase = await db.get(EvalPhase, indicator.phase_id) if indicator else None
+    template = await db.get(EvalTemplate, phase.template_id) if phase else None
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     await db.delete(scorer)
     await db.commit()
@@ -619,6 +738,17 @@ async def create_record(
     current_user: User = Depends(get_current_teacher)
 ):
     """单条录入评价记录"""
+    template = await db.get(EvalTemplate, data.template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
+    await _require_record_target(template, data.student_id, current_user, db)
+    indicator = await db.get(EvalIndicator, data.indicator_id)
+    phase = await db.get(EvalPhase, indicator.phase_id) if indicator else None
+    if not phase or phase.template_id != template.id:
+        raise HTTPException(status_code=400, detail="指标不属于该评价方案")
+    data.score = _validate_indicator_score(data.score, indicator)
+
     record = EvalRecord(
         student_id=data.student_id,
         indicator_id=data.indicator_id,
@@ -656,13 +786,24 @@ async def batch_create_records(
     current_user: User = Depends(get_current_teacher)
 ):
     """批量录入评价记录"""
+    template = await db.get(EvalTemplate, data.template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
+    indicator = await db.get(EvalIndicator, data.indicator_id)
+    phase = await db.get(EvalPhase, indicator.phase_id) if indicator else None
+    if not phase or phase.template_id != template.id:
+        raise HTTPException(status_code=400, detail="指标不属于该评价方案")
+
     records = []
     for r in data.records:
+        await _require_record_target(template, r.get("student_id"), current_user, db)
+        score = _validate_indicator_score(r.get("score"), indicator)
         record = EvalRecord(
             student_id=r.get("student_id"),
             indicator_id=data.indicator_id,
             template_id=data.template_id,
-            score=r.get("score"),
+            score=score,
             scorer_id=current_user.id,
             scorer_role="teacher",
             evidence_type="manual",
@@ -684,11 +825,28 @@ async def list_records(
     current_user: User = Depends(get_current_user)
 ):
     """查询评价记录"""
-    query = select(EvalRecord)
     if template_id:
-        query = query.where(EvalRecord.template_id == template_id)
-    if student_id:
-        query = query.where(EvalRecord.student_id == student_id)
+        template = await db.get(EvalTemplate, template_id)
+        if not template:
+            raise HTTPException(status_code=404, detail="模板不存在")
+        await _require_template_access(template, current_user, db)
+        query = select(EvalRecord).where(EvalRecord.template_id == template_id)
+    else:
+        query = select(EvalRecord)
+
+    if current_user.role == "student":
+        if student_id is not None and student_id != current_user.id:
+            raise HTTPException(status_code=403, detail="只能查询自己的评价记录")
+        query = query.where(EvalRecord.student_id == current_user.id)
+    elif current_user.role == "teacher":
+        if student_id is not None:
+            await require_student_access(student_id, current_user, db)
+            query = query.where(EvalRecord.student_id == student_id)
+        else:
+            managed_class_ids = select(Class.id).where(Class.teacher_id == current_user.id)
+            query = query.join(User, EvalRecord.student_id == User.id).where(
+                User.class_id.in_(managed_class_ids)
+            )
     if indicator_id:
         query = query.where(EvalRecord.indicator_id == indicator_id)
     query = query.order_by(EvalRecord.created_at.desc())
@@ -732,6 +890,11 @@ async def student_self_eval(
     if not indicator_id or not template_id or score is None:
         raise HTTPException(status_code=400, detail="请提供 indicator_id、template_id 和 score")
 
+    template = await db.get(EvalTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
+
     # 验证指标存在且配置了 self 评分主体
     result = await db.execute(
         select(EvalIndicator)
@@ -741,6 +904,10 @@ async def student_self_eval(
     indicator = result.scalar_one_or_none()
     if not indicator:
         raise HTTPException(status_code=404, detail="指标不存在")
+    phase = await db.get(EvalPhase, indicator.phase_id)
+    if not phase or phase.template_id != template_id:
+        raise HTTPException(status_code=400, detail="指标不属于该评价方案")
+    score = _validate_indicator_score(score, indicator)
 
     has_self = any(
         sc.scorer_role == "self"
@@ -801,6 +968,11 @@ async def student_peer_eval(
     if not indicator_id or not template_id or not target_student_id or score is None:
         raise HTTPException(status_code=400, detail="请提供完整参数")
 
+    template = await db.get(EvalTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
+
     # 不能给自己互评
     if target_student_id == current_user.id:
         raise HTTPException(status_code=400, detail="互评不能给自己打分，请使用自评功能")
@@ -814,6 +986,10 @@ async def student_peer_eval(
     indicator = result.scalar_one_or_none()
     if not indicator:
         raise HTTPException(status_code=404, detail="指标不存在")
+    phase = await db.get(EvalPhase, indicator.phase_id)
+    if not phase or phase.template_id != template_id:
+        raise HTTPException(status_code=400, detail="指标不属于该评价方案")
+    score = _validate_indicator_score(score, indicator)
 
     has_peer = any(
         sc.scorer_role == "peer"
@@ -887,14 +1063,17 @@ async def get_indicator_students(
     template = await db.get(EvalTemplate, phase.template_id)
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
 
     # 获取目标学生
     student_query = select(User).where(User.role == "student")
     if current_user.role == "student":
-        # 学生只能看同班同学
-        student_query = student_query.where(User.class_id == current_user.class_id)
+        student_query = student_query.where(User.id == current_user.id)
     elif template.class_id:
         student_query = student_query.where(User.class_id == template.class_id)
+    elif current_user.role == "teacher":
+        managed_class_ids = select(Class.id).where(Class.teacher_id == current_user.id)
+        student_query = student_query.where(User.class_id.in_(managed_class_ids))
     students_result = await db.execute(student_query.order_by(User.id))
     students = students_result.scalars().all()
 
@@ -958,6 +1137,9 @@ async def auto_collect(
     template = result.scalar_one_or_none()
     if not template:
         raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
+    if class_id is not None:
+        await require_class_access(class_id, current_user, db)
 
     # 获取目标学生
     student_query = select(User).where(User.role == "student")
@@ -965,6 +1147,9 @@ async def auto_collect(
         student_query = student_query.where(User.class_id == class_id)
     elif template.class_id:
         student_query = student_query.where(User.class_id == template.class_id)
+    elif current_user.role == "teacher":
+        managed_class_ids = select(Class.id).where(Class.teacher_id == current_user.id)
+        student_query = student_query.where(User.class_id.in_(managed_class_ids))
     students_result = await db.execute(student_query)
     students = students_result.scalars().all()
 
@@ -1205,9 +1390,7 @@ async def get_student_dashboard(
     current_user: User = Depends(get_current_user)
 ):
     """学生个人看板数据"""
-    # 权限检查：学生只能看自己，教师可以看所有
-    if current_user.role == "student" and current_user.id != student_id:
-        raise HTTPException(status_code=403, detail="权限不足")
+    await require_student_access(student_id, current_user, db)
 
     # 成绩可见性检查
     from app.api.auth import _system_settings
@@ -1232,7 +1415,10 @@ async def get_student_dashboard(
         template_id = template.id
     else:
         template = await db.get(EvalTemplate, template_id)
+        if not template:
+            raise HTTPException(status_code=404, detail="模板不存在")
 
+    await _require_template_access(template, current_user, db)
     calc_result = await calculate_student_score(db, student_id, template_id)
     if not calc_result:
         raise HTTPException(status_code=404, detail="计算失败")
@@ -1284,8 +1470,7 @@ async def get_student_radar(
     current_user: User = Depends(get_current_user)
 ):
     """四维雷达图数据"""
-    if current_user.role == "student" and current_user.id != student_id:
-        raise HTTPException(status_code=403, detail="权限不足")
+    await require_student_access(student_id, current_user, db)
 
     from app.api.auth import _system_settings
     if current_user.role == "student" and not _system_settings.get("student_view_grades", True):
@@ -1304,6 +1489,10 @@ async def get_student_radar(
             raise HTTPException(status_code=404, detail="没有激活的评价方案")
         template_id = template.id
 
+    template = await db.get(EvalTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
     calc_result = await calculate_student_score(db, student_id, template_id)
     if not calc_result:
         raise HTTPException(status_code=404, detail="计算失败")
@@ -1320,8 +1509,7 @@ async def get_student_trend(
     current_user: User = Depends(get_current_user)
 ):
     """成长趋势数据"""
-    if current_user.role == "student" and current_user.id != student_id:
-        raise HTTPException(status_code=403, detail="权限不足")
+    await require_student_access(student_id, current_user, db)
 
     from app.api.auth import _system_settings
     if current_user.role == "student" and not _system_settings.get("student_view_grades", True):
@@ -1340,6 +1528,10 @@ async def get_student_trend(
             raise HTTPException(status_code=404, detail="没有激活的评价方案")
         template_id = template.id
 
+    template = await db.get(EvalTemplate, template_id)
+    if not template:
+        raise HTTPException(status_code=404, detail="模板不存在")
+    await _require_template_access(template, current_user, db)
     result = await db.execute(
         select(EvalSnapshot)
         .where(EvalSnapshot.student_id == student_id, EvalSnapshot.template_id == template_id)
@@ -1372,6 +1564,7 @@ async def get_class_dashboard(
     class_obj = await db.get(Class, class_id)
     if not class_obj:
         raise HTTPException(status_code=404, detail="班级不存在")
+    await require_class_access(class_id, current_user, db)
 
     # 获取活跃模板
     if not template_id:
@@ -1385,6 +1578,14 @@ async def get_class_dashboard(
         if not template:
             raise HTTPException(status_code=404, detail="没有激活的评价方案")
         template_id = template.id
+    else:
+        template = await db.get(EvalTemplate, template_id)
+        if not template:
+            raise HTTPException(status_code=404, detail="模板不存在")
+
+    await _require_template_access(template, current_user, db)
+    if template.class_id is not None and template.class_id != class_id:
+        raise HTTPException(status_code=403, detail="评价方案不属于该班级")
 
     # 获取班级学生
     students_result = await db.execute(
@@ -1506,6 +1707,8 @@ async def ai_generate_template(
 
     if not course_name:
         raise HTTPException(status_code=400, detail="请提供课程名称")
+    if data.get("class_id") is not None:
+        await require_class_access(data["class_id"], current_user, db)
 
     result = await _run_ai(ai_service.generate_eval_template(
         course_name=course_name,
@@ -1628,6 +1831,7 @@ async def ai_suggest_indicators(
         .options(selectinload(EvalTemplate.phases).selectinload(EvalPhase.indicators))
     )
     template = template_result.scalar_one()
+    await _require_template_access(template, current_user, db)
 
     existing = [f"{i.name}(权重{i.weight}%)" for i in phase.indicators]
     other_phases = [f"{p.name}(权重{p.weight}%)" for p in template.phases if p.id != phase_id]
@@ -1662,11 +1866,12 @@ async def ai_diagnose_student(
     student_id: int,
     template_id: Optional[int] = None,
     db: AsyncSession = Depends(get_db),
-    current_user: User = Depends(get_current_teacher)
+    current_user: User = Depends(get_current_user)
 ):
     """AI 学生个体诊断"""
     from app.services.ai_service import ai_service
 
+    await require_student_access(student_id, current_user, db)
     student = await db.get(User, student_id)
     if not student:
         raise HTTPException(status_code=404, detail="学生不存在")
@@ -1691,7 +1896,10 @@ async def ai_diagnose_student(
         template_id = template.id
     else:
         template = await db.get(EvalTemplate, template_id)
+        if not template:
+            raise HTTPException(status_code=404, detail="模板不存在")
 
+    await _require_template_access(template, current_user, db)
     # 计算学生分数
     calc = await calculate_student_score(db, student_id, template_id)
     if not calc:

@@ -551,36 +551,40 @@ systemctl restart learning-system
 | `backend/uploads/` | 用户上传的文件 |
 | `backend/.env` | 环境配置（含 API Key） |
 
-建议定期备份：
+项目提供 `ops/backup.py`：使用 SQLite 在线备份 API，避免直接复制正在写入的数据库文件；
+备份完成后自动执行完整性检查和外键检查，失败时不会留下正式备份。
+
 ```bash
-# 创建备份脚本
-cat > /www/wwwroot/learning-system/backup.sh << 'EOF'
-#!/bin/bash
-BACKUP_DIR="/www/backup/learning-system"
-DATE=$(date +%Y%m%d_%H%M%S)
-mkdir -p $BACKUP_DIR
+# 手动备份（默认保留 30 天）
+python3 ops/backup.py
 
-# 备份数据库
-cp /www/wwwroot/learning-system/backend/data/teaching.db $BACKUP_DIR/teaching_$DATE.db
+# 自定义数据库位置、备份目录和保留天数
+python3 ops/backup.py \
+  --database /www/wwwroot/learning-system/backend/data/teaching.db \
+  --backup-dir /www/backup/learning-system \
+  --retention-days 30
 
-# 备份上传文件
-tar czf $BACKUP_DIR/uploads_$DATE.tar.gz -C /www/wwwroot/learning-system/backend uploads/
+# 恢复前先停后端，再把备份复制到数据目录
+cp /www/backup/learning-system/teaching_YYYYMMDD_HHMMSS.db \
+  /www/wwwroot/learning-system/backend/data/teaching.db
+python3 ops/backup.py --database /www/wwwroot/learning-system/backend/data/teaching.db \
+  --backup-dir /tmp/learning-system-restore-check
+rm -rf /tmp/learning-system-restore-check
+```
 
-# 只保留最近 30 天的备份
-find $BACKUP_DIR -name "*.db" -mtime +30 -delete
-find $BACKUP_DIR -name "*.tar.gz" -mtime +30 -delete
+上传文件仍需单独归档：
 
-echo "备份完成: $DATE"
-EOF
-
-chmod +x /www/wwwroot/learning-system/backup.sh
+```bash
+tar czf /www/backup/learning-system/uploads_$(date +%Y%m%d_%H%M%S).tar.gz \
+  -C /www/wwwroot/learning-system/backend uploads/
 ```
 
 设置定时备份（每天凌晨 3 点）：
+
 ```bash
 crontab -e
 # 添加以下行
-0 3 * * * /www/wwwroot/learning-system/backup.sh >> /var/log/backup.log 2>&1
+0 3 * * * cd /www/wwwroot/learning-system && /usr/bin/python3 ops/backup.py >> /var/log/backup.log 2>&1
 ```
 
 ---

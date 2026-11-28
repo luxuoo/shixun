@@ -206,9 +206,23 @@ async def score_submission(
     if not step:
         raise HTTPException(status_code=404, detail="步骤不存在")
 
+    submission_result = await db.execute(
+        select(Submission).where(
+            Submission.id == request.submission_id,
+            Submission.user_id == current_user.id,
+            Submission.task_id == request.task_id,
+            Submission.step_id == request.step_id,
+        )
+    )
+    submission = submission_result.scalar_one_or_none()
+    if not submission:
+        raise HTTPException(status_code=404, detail="提交记录不存在")
+    if request.code != (submission.code or ""):
+        raise HTTPException(status_code=400, detail="评分代码与提交记录不一致")
+
     # 调用 AI 服务评分
     result = await _run_ai(ai_service.score_submission(
-        code=request.code,
+        code=submission.code or "",
         step_requirements=step.requirements or "",
         task_title=task.title,
         step_title=step.title
@@ -226,21 +240,12 @@ async def score_submission(
     )
     db.add(ai_log)
 
-    # 更新最近一次提交的 AI 评分
-    submission_result = await db.execute(
-        select(Submission)
-        .where(
-            Submission.user_id == current_user.id,
-            Submission.task_id == request.task_id,
-            Submission.step_id == request.step_id
-        )
-        .order_by(Submission.submitted_at.desc())
-        .limit(1)
+    submission.ai_score = result["total_score"]
+    submission.ai_feedback = result["feedback"]
+    submission.final_score = scoring.submission_final(
+        submission.ai_score, submission.teacher_score, scoring.current_weights()
     )
-    submission = submission_result.scalar_one_or_none()
-    if submission:
-        submission.ai_score = result["total_score"]
-        submission.ai_feedback = result["feedback"]
+    if submission.status != "reviewed":
         submission.status = "ai_scored"
 
     # 更新评分记录
@@ -262,7 +267,7 @@ async def score_submission(
             )
         )
         avg_score = all_scores_result.scalar()
-        score.ai_total_score = avg_score if avg_score else result["total_score"]
+        score.ai_total_score = avg_score if avg_score is not None else result["total_score"]
 
         # 计算完成率
         total_steps_result = await db.execute(

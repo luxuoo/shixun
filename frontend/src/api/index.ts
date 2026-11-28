@@ -134,7 +134,7 @@ export const aiApi = {
     api.post('/ai/hint', data),
   analyzeCode: (data: { task_id: number; step_id: number; code: string }) =>
     api.post('/ai/analyze', data),
-  scoreSubmission: (data: { task_id: number; step_id: number; code: string }) =>
+  scoreSubmission: (data: { submission_id: number; task_id: number; step_id: number; code: string }) =>
     api.post('/ai/score', data),
   getHistory: (task_id?: number) =>
     api.get('/ai/history', { params: { task_id } })

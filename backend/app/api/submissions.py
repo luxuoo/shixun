@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_current_user, require_student_access
 from app.models.user import User
 from app.models.task import Task, TaskStep
 from app.models.submission import Submission
@@ -21,6 +21,7 @@ router = APIRouter(prefix="/api/submissions", tags=["提交"])
 
 
 async def _auto_score_background(
+    submission_id: int,
     user_id: int,
     task_id: int,
     step_id: int,
@@ -53,17 +54,24 @@ async def _auto_score_background(
             if ai_result is None:
                 raise last_err or RuntimeError("AI 评分失败")
 
-            # 更新提交记录
+            # 只回写触发本次评分的提交，避免旧任务覆盖后续提交
             sub_result = await db.execute(
-                select(Submission)
-                .where(Submission.user_id == user_id, Submission.task_id == task_id, Submission.step_id == step_id)
-                .order_by(Submission.submitted_at.desc())
-                .limit(1)
+                select(Submission).where(
+                    Submission.id == submission_id,
+                    Submission.user_id == user_id,
+                    Submission.task_id == task_id,
+                    Submission.step_id == step_id,
+                )
             )
             submission = sub_result.scalar_one_or_none()
-            if submission:
-                submission.ai_score = ai_result["total_score"]
-                submission.ai_feedback = ai_result["feedback"]
+            if not submission:
+                raise RuntimeError("触发评分的提交记录不存在")
+            submission.ai_score = ai_result["total_score"]
+            submission.ai_feedback = ai_result["feedback"]
+            submission.final_score = scoring.submission_final(
+                submission.ai_score, submission.teacher_score, scoring.current_weights()
+            )
+            if submission.status != "reviewed":
                 submission.status = "ai_scored"
 
             # 记录 AI 日志
@@ -87,7 +95,7 @@ async def _auto_score_background(
                     .where(Submission.user_id == user_id, Submission.task_id == task_id, Submission.ai_score.isnot(None))
                 )
                 avg_score = all_scores_result.scalar()
-                score.ai_total_score = avg_score if avg_score else ai_result["total_score"]
+                score.ai_total_score = avg_score if avg_score is not None else ai_result["total_score"]
 
                 total_steps_result = await db.execute(select(func.count(TaskStep.id)).where(TaskStep.task_id == task_id))
                 total_steps = total_steps_result.scalar() or 1
@@ -99,9 +107,11 @@ async def _auto_score_background(
                 completed_steps = completed_steps_result.scalar() or 0
                 score.completion_rate = (completed_steps / total_steps) * 100
 
-                # 使用统一公式计算最终分数
-                from app.api.admin import calc_final_score
-                score.final_score = calc_final_score(score)
+                score.final_score = scoring.task_final(
+                    score.ai_total_score, score.teacher_score,
+                    score.attendance_score, score.bonus_score,
+                    scoring.current_weights(), score.teacher_score is not None,
+                )
                 score.status = "completed"
 
             await db.commit()
@@ -116,16 +126,19 @@ async def _auto_score_background(
                     tokens_used=0
                 )
                 db.add(error_log)
-                # 将提交状态改为错误，避免永久pending
+                # 将提交状态改为失败，避免永久 pending
                 sub_result = await db.execute(
-                    select(Submission)
-                    .where(Submission.user_id == user_id, Submission.task_id == task_id, Submission.step_id == step_id)
-                    .order_by(Submission.submitted_at.desc())
-                    .limit(1)
+                    select(Submission).where(
+                        Submission.id == submission_id,
+                        Submission.user_id == user_id,
+                        Submission.task_id == task_id,
+                        Submission.step_id == step_id,
+                    )
                 )
                 submission = sub_result.scalar_one_or_none()
-                if submission and submission.status == "pending":
-                    submission.ai_feedback = f"AI 评分失败：{str(e)[:200]}。请联系教师手动评分。"
+                if submission and submission.status != "reviewed":
+                    submission.status = "score_failed"
+                    submission.ai_feedback = f"AI 评分失败：{str(e)[:200]}。请重新评分或联系教师。"
                 await db.commit()
             except Exception:
                 print(f"后台 AI 评分失败且记录错误日志也失败: {e}")
@@ -147,14 +160,16 @@ async def rescore_submission(
     sub = await db.get(Submission, submission_id)
     if not sub:
         raise HTTPException(status_code=404, detail="提交记录不存在")
-    if current_user.role == "student" and sub.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="无权操作他人的提交")
+    await require_student_access(sub.user_id, current_user, db)
 
     task = await db.get(Task, sub.task_id)
     step = await db.get(TaskStep, sub.step_id)
     if not task or not step:
         raise HTTPException(status_code=404, detail="任务或步骤已删除")
 
+    if sub.status != "reviewed":
+        sub.status = "pending"
+    await db.commit()
     try:
         ai_result = await ai_service.score_submission(
             code=sub.code or "",
@@ -163,12 +178,20 @@ async def rescore_submission(
             step_title=step.title
         )
     except Exception as e:
+        if sub.status != "reviewed":
+            sub.status = "score_failed"
+            sub.ai_feedback = f"AI 评分失败：{str(e)[:200]}。请稍后重试或联系教师。"
+            await db.commit()
         detail, code = ai_error_detail(e)
         raise HTTPException(status_code=code, detail=detail)
 
     sub.ai_score = ai_result["total_score"]
     sub.ai_feedback = ai_result["feedback"]
-    sub.status = "ai_scored"
+    sub.final_score = scoring.submission_final(
+        sub.ai_score, sub.teacher_score, scoring.current_weights()
+    )
+    if sub.status != "reviewed":
+        sub.status = "ai_scored"
 
     # 同步更新任务级分数
     score_result = await db.execute(
@@ -184,9 +207,12 @@ async def rescore_submission(
             )
         )
         avg_score = avg_result.scalar()
-        score.ai_total_score = avg_score if avg_score else ai_result["total_score"]
-        from app.api.admin import calc_final_score
-        score.final_score = calc_final_score(score)
+        score.ai_total_score = avg_score if avg_score is not None else ai_result["total_score"]
+        score.final_score = scoring.task_final(
+            score.ai_total_score, score.teacher_score,
+            score.attendance_score, score.bonus_score,
+            scoring.current_weights(), score.teacher_score is not None,
+        )
 
     await db.commit()
 
@@ -285,6 +311,7 @@ async def create_submission(
     if _system_settings.get("ai_auto_score", True):
         background_tasks.add_task(
             _auto_score_background,
+            submission_id=submission.id,
             user_id=current_user.id,
             task_id=submission_data.task_id,
             step_id=submission_data.step_id,
@@ -327,10 +354,7 @@ async def get_submission(
     if not submission:
         raise HTTPException(status_code=404, detail="提交记录不存在")
 
-    # 学生只能查看自己的提交
-    if current_user.role == "student" and submission.user_id != current_user.id:
-        raise HTTPException(status_code=403, detail="权限不足")
-
+    await require_student_access(submission.user_id, current_user, db)
     return submission
 
 

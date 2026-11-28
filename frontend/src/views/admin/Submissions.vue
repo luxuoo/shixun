@@ -144,6 +144,7 @@ const batchForm = ref({
 const statusOptions = [
   { label: '待评分', value: 'pending' },
   { label: 'AI 已评分', value: 'ai_scored' },
+  { label: '待重评', value: 'score_failed' },
   { label: '老师已审核', value: 'reviewed' }
 ]
 
@@ -210,12 +211,12 @@ const columns = [
 ]
 
 function getStatusType(status: string) {
-  const types: Record<string, string> = { 'pending': 'warning', 'ai_scored': 'info', 'reviewed': 'success' }
+  const types: Record<string, string> = { 'pending': 'warning', 'ai_scored': 'info', 'score_failed': 'error', 'reviewed': 'success' }
   return types[status] as any || 'default'
 }
 
 function getStatusLabel(status: string) {
-  const labels: Record<string, string> = { 'pending': '待评分', 'ai_scored': 'AI 已评分', 'reviewed': '老师已审核' }
+  const labels: Record<string, string> = { 'pending': '待评分', 'ai_scored': 'AI 已评分', 'score_failed': '待重评', 'reviewed': '老师已审核' }
   return labels[status] || status
 }
 

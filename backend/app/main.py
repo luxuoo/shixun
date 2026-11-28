@@ -1,13 +1,15 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 from contextlib import asynccontextmanager
 from datetime import datetime
 import os
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
-from app.core.database import init_db
+from app.core.database import init_db, get_db
 from app.api import auth, tasks, submissions, ai, admin, evaluation, ops, upload
 from app.models import (
     User, Class, Task, TaskStep, Submission, Attachment, AiLog, Score,
@@ -112,12 +114,16 @@ STARTED_AT = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 @app.get("/health")
-async def health_check():
+async def health_check(db: AsyncSession = Depends(get_db)):
     """健康检查，同时暴露运行版本
 
     运维页面据此判断「软链指向的版本」与「进程实际运行的版本」是否一致 ——
     systemd 单元没改到 .deploy/current 时，两者会不一致，页面会直接报警。
     """
+    try:
+        await db.execute(text("SELECT 1"))
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="数据库不可用") from exc
     return {
         "status": "healthy",
         "version": app.version,

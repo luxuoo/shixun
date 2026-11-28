@@ -13,7 +13,7 @@ class Submission(Base):
     step_id = Column(Integer, ForeignKey("task_steps.id"), nullable=False)
     code = Column(Text, nullable=False)
     language = Column(String(20), default="python")
-    status = Column(String(20), default="pending")  # pending/ai_scored/reviewed
+    status = Column(String(20), default="pending")  # pending/ai_scored/score_failed/reviewed
     ai_score = Column(Float)
     ai_feedback = Column(Text)
     teacher_score = Column(Float)

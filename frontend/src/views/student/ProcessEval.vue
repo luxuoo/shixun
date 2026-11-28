@@ -143,6 +143,9 @@
             </n-button>
           </div>
 
+          <n-alert v-if="diagnoseError" type="error" style="margin-bottom: 16px;">
+            {{ diagnoseError }}
+          </n-alert>
           <n-spin :show="diagnoseLoading">
             <div v-if="diagnoseReport" class="ai-report-content">
               <div v-html="renderMarkdown(diagnoseReport)"></div>
@@ -170,7 +173,7 @@
 
 <script setup lang="ts">
 import { ref, computed, onMounted, onBeforeUnmount, nextTick, watch, h } from 'vue'
-import { NTag } from 'naive-ui'
+import { NTag, useMessage } from 'naive-ui'
 import { evalApi, authApi } from '@/api'
 import { useUserStore } from '@/stores/user'
 import { useThemeStore } from '@/stores/theme'
@@ -211,6 +214,7 @@ interface TrendData {
 
 const userStore = useUserStore()
 const themeStore = useThemeStore()
+const message = useMessage()
 const loading = ref(false)
 const gradesVisible = ref(true)
 const dashboardData = ref<DashboardData | null>(null)
@@ -227,6 +231,7 @@ const detailTableData = ref<any[]>([])
 // AI 诊断报告相关状态
 const diagnoseLoading = ref(false)
 const diagnoseReport = ref<string | null>(null)
+const diagnoseError = ref<string | null>(null)
 
 // 是否有饼图数据
 const hasPieData = computed(() => {
@@ -399,12 +404,15 @@ async function generateDiagnoseReport() {
   if (!studentId) return
 
   diagnoseLoading.value = true
+  diagnoseError.value = null
   try {
     const res: any = await evalApi.aiDiagnoseStudent(studentId)
     diagnoseReport.value = res?.report || res?.data?.report || res?.content || (typeof res === 'string' ? res : JSON.stringify(res))
   } catch (e: any) {
     console.error('Failed to generate AI diagnose report:', e)
     diagnoseReport.value = null
+    diagnoseError.value = e?.response?.data?.detail || e?.message || '诊断报告生成失败，请稍后重试'
+    message.error(diagnoseError.value || '诊断报告生成失败，请稍后重试')
   } finally {
     diagnoseLoading.value = false
   }

@@ -61,9 +61,49 @@ async def get_current_user(
 
     result = await db.execute(select(User).where(User.username == username))
     user = result.scalar_one_or_none()
-    if user is None:
+    if user is None or not user.is_active:
         raise credentials_exception
     return user
+
+
+async def require_class_access(
+    class_id: int,
+    current_user,
+    db: AsyncSession,
+):
+    from app.models.user import Class
+
+    if current_user.role == "admin":
+        return
+    class_obj = await db.get(Class, class_id)
+    if not class_obj:
+        raise HTTPException(status_code=404, detail="班级不存在")
+    if current_user.role != "teacher" or class_obj.teacher_id != current_user.id:
+        raise HTTPException(status_code=403, detail="无权访问该班级")
+
+
+async def require_student_access(
+    student_id: int,
+    current_user,
+    db: AsyncSession,
+):
+    from app.models.user import User
+
+    if current_user.role == "admin":
+        return
+    if current_user.role == "student":
+        if current_user.id != student_id:
+            raise HTTPException(status_code=403, detail="只能访问自己的数据")
+        return
+    if current_user.role == "teacher":
+        student = await db.get(User, student_id)
+        if not student or student.role != "student":
+            raise HTTPException(status_code=404, detail="学生不存在")
+        if student.class_id is None:
+            raise HTTPException(status_code=403, detail="该学生尚未分配班级")
+        await require_class_access(student.class_id, current_user, db)
+        return
+    raise HTTPException(status_code=403, detail="权限不足")
 
 
 async def get_current_teacher(current_user=Depends(get_current_user)):

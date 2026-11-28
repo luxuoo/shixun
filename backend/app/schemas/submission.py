@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, field_validator
 from typing import Optional, List
 from datetime import datetime
 
@@ -37,8 +37,15 @@ class SubmissionResponse(SubmissionBase):
 
 
 class SubmissionReview(BaseModel):
-    teacher_score: float
+    teacher_score: float = Field(ge=0, le=100, allow_inf_nan=False)
     teacher_comment: Optional[str] = None
+
+    @field_validator("teacher_score", mode="before")
+    @classmethod
+    def validate_teacher_score(cls, value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError("评分必须是数值")
+        return value
 
 
 class AiHintRequest(BaseModel):
@@ -66,6 +73,7 @@ class AiAnalyzeResponse(BaseModel):
 
 
 class AiScoreRequest(BaseModel):
+    submission_id: int
     task_id: int
     step_id: int
     code: str

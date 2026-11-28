@@ -1,9 +1,13 @@
 from fastapi import APIRouter, Depends, HTTPException, status
+import math
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, func, update, delete
 from datetime import datetime, timedelta, timezone
 from app.core.database import get_db
-from app.core.security import get_current_teacher, get_current_admin, get_current_user
+from app.core.security import (
+    get_current_teacher, get_current_admin, get_current_user,
+    require_class_access, require_student_access,
+)
 from app.models.user import User, Class
 from app.models.task import Task, TaskStep
 from app.models.submission import Submission
@@ -185,35 +189,31 @@ async def get_dashboard(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_teacher)
 ):
-    # 学生总数
-    students_count = await db.execute(
-        select(func.count(User.id)).where(User.role == "student")
-    )
-    total_students = students_count.scalar() or 0
+    managed_students = None
+    if current_user.role == "teacher":
+        managed_students = select(User.id).where(
+            User.role == "student",
+            User.class_id.in_(select(Class.id).where(Class.teacher_id == current_user.id)),
+        )
 
-    # 任务总数
-    tasks_count = await db.execute(select(func.count(Task.id)))
-    total_tasks = tasks_count.scalar() or 0
+    students_query = select(func.count(User.id)).where(User.role == "student")
+    submissions_query = select(func.count(Submission.id))
+    ai_calls_query = select(func.count(AiLog.id))
+    avg_score_query = select(func.avg(Score.final_score)).where(Score.final_score.isnot(None))
+    completed_query = select(func.count(Score.id)).where(Score.status == "completed")
+    if managed_students is not None:
+        students_query = students_query.where(User.id.in_(managed_students))
+        submissions_query = submissions_query.where(Submission.user_id.in_(managed_students))
+        ai_calls_query = ai_calls_query.where(AiLog.user_id.in_(managed_students))
+        avg_score_query = avg_score_query.where(Score.user_id.in_(managed_students))
+        completed_query = completed_query.where(Score.user_id.in_(managed_students))
 
-    # 提交总数
-    submissions_count = await db.execute(select(func.count(Submission.id)))
-    total_submissions = submissions_count.scalar() or 0
-
-    # AI 调用总数
-    ai_calls_count = await db.execute(select(func.count(AiLog.id)))
-    total_ai_calls = ai_calls_count.scalar() or 0
-
-    # 平均分
-    avg_score_result = await db.execute(
-        select(func.avg(Score.final_score)).where(Score.final_score.isnot(None))
-    )
-    avg_score = avg_score_result.scalar() or 0
-
-    # 完成率统计
-    completed_count = await db.execute(
-        select(func.count(Score.id)).where(Score.status == "completed")
-    )
-    completed_tasks = completed_count.scalar() or 0
+    total_students = (await db.execute(students_query)).scalar() or 0
+    total_tasks = (await db.execute(select(func.count(Task.id)))).scalar() or 0
+    total_submissions = (await db.execute(submissions_query)).scalar() or 0
+    total_ai_calls = (await db.execute(ai_calls_query)).scalar() or 0
+    avg_score = (await db.execute(avg_score_query)).scalar() or 0
+    completed_tasks = (await db.execute(completed_query)).scalar() or 0
 
     return {
         "total_students": total_students,
@@ -233,7 +233,11 @@ async def get_students(
 ):
     query = select(User).where(User.role == "student")
     if class_id:
+        await require_class_access(class_id, current_user, db)
         query = query.where(User.class_id == class_id)
+    elif current_user.role == "teacher":
+        managed_class_ids = select(Class.id).where(Class.teacher_id == current_user.id)
+        query = query.where(User.class_id.in_(managed_class_ids))
     result = await db.execute(query)
     return result.scalars().all()
 
@@ -269,6 +273,7 @@ async def get_student_detail(
     current_user: User = Depends(get_current_teacher)
 ):
     # 获取学生信息
+    await require_student_access(student_id, current_user, db)
     student_result = await db.execute(select(User).where(User.id == student_id))
     student = student_result.scalar_one_or_none()
     if not student:
@@ -335,10 +340,16 @@ async def get_all_submissions(
     current_user: User = Depends(get_current_teacher)
 ):
     query = select(Submission)
+    if user_id:
+        await require_student_access(user_id, current_user, db)
+        query = query.where(Submission.user_id == user_id)
+    elif current_user.role == "teacher":
+        managed_class_ids = select(Class.id).where(Class.teacher_id == current_user.id)
+        query = query.join(User, Submission.user_id == User.id).where(
+            User.class_id.in_(managed_class_ids)
+        )
     if task_id:
         query = query.where(Submission.task_id == task_id)
-    if user_id:
-        query = query.where(Submission.user_id == user_id)
     if status:
         query = query.where(Submission.status == status)
     query = query.order_by(Submission.submitted_at.desc())
@@ -377,6 +388,7 @@ async def review_submission(
     submission = result.scalar_one_or_none()
     if not submission:
         raise HTTPException(status_code=404, detail="提交记录不存在")
+    await require_student_access(submission.user_id, current_user, db)
 
     # 更新老师评分
     submission.teacher_score = review_data.teacher_score
@@ -412,43 +424,33 @@ async def get_ai_stats(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_teacher)
 ):
-    # AI 调用类型统计
-    type_stats = await db.execute(
-        select(
-            AiLog.request_type,
-            func.count(AiLog.id).label("count")
-        )
-        .group_by(AiLog.request_type)
+    managed_students = select(User.id).where(
+        User.role == "student",
+        User.class_id.in_(select(Class.id).where(Class.teacher_id == current_user.id)),
     )
+    type_query = select(AiLog.request_type, func.count(AiLog.id).label("count")).group_by(AiLog.request_type)
+    level_query = select(AiLog.hint_level, func.count(AiLog.id).label("count")).where(
+        AiLog.request_type == "hint"
+    ).group_by(AiLog.hint_level)
+    token_query = select(func.sum(AiLog.tokens_used))
+    daily_query = select(
+        func.date(AiLog.created_at).label("date"),
+        func.count(AiLog.id).label("count"),
+    ).group_by(func.date(AiLog.created_at)).order_by(func.date(AiLog.created_at).desc()).limit(7)
+    if current_user.role == "teacher":
+        type_query = type_query.where(AiLog.user_id.in_(managed_students))
+        level_query = level_query.where(AiLog.user_id.in_(managed_students))
+        token_query = token_query.where(AiLog.user_id.in_(managed_students))
+        daily_query = daily_query.where(AiLog.user_id.in_(managed_students))
+
+    type_stats = await db.execute(type_query)
     type_distribution = {row[0]: row[1] for row in type_stats}
 
-    # 提示级别统计
-    level_stats = await db.execute(
-        select(
-            AiLog.hint_level,
-            func.count(AiLog.id).label("count")
-        )
-        .where(AiLog.request_type == "hint")
-        .group_by(AiLog.hint_level)
-    )
+    level_stats = await db.execute(level_query)
     level_distribution = {f"level_{row[0]}": row[1] for row in level_stats}
 
-    # Token 使用统计
-    token_stats = await db.execute(
-        select(func.sum(AiLog.tokens_used))
-    )
-    total_tokens = token_stats.scalar() or 0
-
-    # 每日调用统计（最近7天）
-    daily_stats = await db.execute(
-        select(
-            func.date(AiLog.created_at).label("date"),
-            func.count(AiLog.id).label("count")
-        )
-        .group_by(func.date(AiLog.created_at))
-        .order_by(func.date(AiLog.created_at).desc())
-        .limit(7)
-    )
+    total_tokens = (await db.execute(token_query)).scalar() or 0
+    daily_stats = await db.execute(daily_query)
     daily_calls = [{"date": str(row[0]), "count": row[1]} for row in daily_stats]
 
     return {
@@ -466,7 +468,10 @@ async def get_classes(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(get_current_teacher)
 ):
-    result = await db.execute(select(Class))
+    query = select(Class)
+    if current_user.role == "teacher":
+        query = query.where(Class.teacher_id == current_user.id)
+    result = await db.execute(query)
     classes = result.scalars().all()
     # 补充教师姓名和学生人数
     response = []
@@ -543,8 +548,25 @@ async def assign_students_to_class(
     cls = result.scalar_one_or_none()
     if not cls:
         raise HTTPException(status_code=404, detail="班级不存在")
+    await require_class_access(class_id, current_user, db)
 
     student_ids = data.get("student_ids", [])
+    if not isinstance(student_ids, list) or any(not isinstance(sid, int) or isinstance(sid, bool) for sid in student_ids):
+        raise HTTPException(status_code=400, detail="学生列表格式不正确")
+    student_ids = list(dict.fromkeys(student_ids))
+
+    students = []
+    if student_ids:
+        result = await db.execute(
+            select(User).where(User.id.in_(student_ids), User.role == "student")
+        )
+        students = list(result.scalars().all())
+        if len(students) != len(student_ids):
+            raise HTTPException(status_code=400, detail="选中的学生不存在")
+
+    for student in students:
+        if current_user.role == "teacher" and student.class_id is not None:
+            await require_class_access(student.class_id, current_user, db)
 
     # 先把该班级中原有的学生全部移除（class_id 置空）
     await db.execute(
@@ -581,34 +603,46 @@ async def batch_score_submissions(
         raise HTTPException(status_code=400, detail="请选择提交记录")
     if teacher_score is None:
         raise HTTPException(status_code=400, detail="请输入评分")
+    if (
+        isinstance(teacher_score, bool)
+        or not isinstance(teacher_score, (int, float))
+        or not math.isfinite(teacher_score)
+        or not 0 <= teacher_score <= 100
+    ):
+        raise HTTPException(status_code=400, detail="评分必须是 0-100 之间的数值")
 
-    success_count = 0
+    submissions = []
     for sid in submission_ids:
         result = await db.execute(select(Submission).where(Submission.id == sid))
         submission = result.scalar_one_or_none()
         if submission:
-            submission.teacher_score = teacher_score
-            submission.teacher_comment = teacher_comment
-            submission.status = "reviewed"
-            submission.reviewed_at = datetime.now(timezone.utc)
-            submission.final_score = scoring.submission_final(
-                submission.ai_score, teacher_score, scoring.current_weights()
-            )
+            await require_student_access(submission.user_id, current_user, db)
+            submissions.append(submission)
 
-            # 更新评分记录
-            score_result = await db.execute(
-                select(Score).where(
-                    Score.user_id == submission.user_id,
-                    Score.task_id == submission.task_id
-                )
-            )
-            score = score_result.scalar_one_or_none()
-            if score:
-                score.teacher_score = teacher_score
-                score.final_score = calc_final_score(score)
-                score.status = "reviewed"
+    success_count = 0
+    for submission in submissions:
+        submission.teacher_score = teacher_score
+        submission.teacher_comment = teacher_comment
+        submission.status = "reviewed"
+        submission.reviewed_at = datetime.now(timezone.utc)
+        submission.final_score = scoring.submission_final(
+            submission.ai_score, teacher_score, scoring.current_weights()
+        )
 
-            success_count += 1
+        # 更新评分记录
+        score_result = await db.execute(
+            select(Score).where(
+                Score.user_id == submission.user_id,
+                Score.task_id == submission.task_id
+            )
+        )
+        score = score_result.scalar_one_or_none()
+        if score:
+            score.teacher_score = teacher_score
+            score.final_score = calc_final_score(score)
+            score.status = "reviewed"
+
+        success_count += 1
 
     await db.commit()
     return {"message": f"成功评分 {success_count} 条提交记录"}
@@ -623,6 +657,7 @@ async def get_class_stats(
     current_user: User = Depends(get_current_teacher)
 ):
     # 班级信息
+    await require_class_access(class_id, current_user, db)
     class_result = await db.execute(select(Class).where(Class.id == class_id))
     cls = class_result.scalar_one_or_none()
     if not cls:
@@ -735,8 +770,16 @@ async def get_ai_logs(
     count_query = select(func.count(AiLog.id))
 
     if user_id:
+        await require_student_access(user_id, current_user, db)
         query = query.where(AiLog.user_id == user_id)
         count_query = count_query.where(AiLog.user_id == user_id)
+    elif current_user.role == "teacher":
+        managed_students = select(User.id).where(
+            User.role == "student",
+            User.class_id.in_(select(Class.id).where(Class.teacher_id == current_user.id)),
+        )
+        query = query.where(AiLog.user_id.in_(managed_students))
+        count_query = count_query.where(AiLog.user_id.in_(managed_students))
     if request_type:
         query = query.where(AiLog.request_type == request_type)
         count_query = count_query.where(AiLog.request_type == request_type)
@@ -800,6 +843,14 @@ async def record_rollcall(
     student = student_result.scalar_one_or_none()
     if not student:
         raise HTTPException(status_code=404, detail="学生不存在")
+    await require_student_access(student_id, current_user, db)
+
+    class_id = class_id or student.class_id
+    if class_id is None:
+        raise HTTPException(status_code=400, detail="学生尚未分配班级")
+    if student.class_id != class_id:
+        raise HTTPException(status_code=400, detail="班级与学生不匹配")
+    await require_class_access(class_id, current_user, db)
 
     # 同一天重复点名不再加分（原来重复点击会重复累加）
     today = datetime.now(timezone.utc).date()
@@ -849,7 +900,11 @@ async def get_today_rollcall(
     today = datetime.now(timezone.utc).date()
     query = select(RollcallRecord).where(func.date(RollcallRecord.created_at) == today)
     if class_id:
+        await require_class_access(class_id, current_user, db)
         query = query.where(RollcallRecord.class_id == class_id)
+    elif current_user.role == "teacher":
+        managed_classes = select(Class.id).where(Class.teacher_id == current_user.id)
+        query = query.where(RollcallRecord.class_id.in_(managed_classes))
     result = await db.execute(query)
     records = result.scalars().all()
     return {"student_ids": [r.student_id for r in records], "count": len(records)}
@@ -948,10 +1003,18 @@ async def export_grades(
 
     query = select(User).where(User.role == "student")
     if class_id:
+        await require_class_access(class_id, current_user, db)
         query = query.where(User.class_id == class_id)
+    elif current_user.role == "teacher":
+        query = query.where(
+            User.class_id.in_(select(Class.id).where(Class.teacher_id == current_user.id))
+        )
     students = (await db.execute(query.order_by(User.student_id))).scalars().all()
 
-    class_map = {c.id: c.name for c in (await db.execute(select(Class))).scalars().all()}
+    class_query = select(Class)
+    if current_user.role == "teacher":
+        class_query = class_query.where(Class.teacher_id == current_user.id)
+    class_map = {c.id: c.name for c in (await db.execute(class_query)).scalars().all()}
 
     buf = _io.StringIO()
     buf.write("\ufeff")  # BOM，Excel 打开中文不乱码

@@ -5,6 +5,7 @@
 """
 import asyncio
 import json
+import math
 import re
 from typing import Optional
 
@@ -413,40 +414,40 @@ total_score 必须 = correctness*0.4 + code_style*0.2 + completion*0.3 + creativ
         tokens_used = result["tokens_used"]
 
         score_data = self._extract_json(content)
+        if not isinstance(score_data, dict):
+            raise AiServiceError("AI 评分结果不是有效的 JSON 对象，请重新评分", status_code=502)
 
-        if score_data:
-            try:
-                correctness = float(score_data.get("correctness", 60))
-                code_style = float(score_data.get("code_style", 60))
-                completion = float(score_data.get("completion", 60))
-                creativity = float(score_data.get("creativity", 60))
-                # 重新计算 total，避免 AI 算错
-                total = round(
-                    correctness * 0.4 + code_style * 0.2 +
-                    completion * 0.3 + creativity * 0.1
-                )
-                return {
-                    "total_score": total,
-                    "correctness": correctness,
-                    "code_style": code_style,
-                    "completion": completion,
-                    "creativity": creativity,
-                    "feedback": score_data.get("feedback", ""),
-                    "suggestions": score_data.get("suggestions", []),
-                    "tokens_used": tokens_used,
-                }
-            except (ValueError, TypeError):
-                pass
+        dimensions = ("correctness", "code_style", "completion", "creativity")
+        scores = {}
+        for name in dimensions:
+            value = score_data.get(name)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise AiServiceError(f"AI 评分缺少有效的 {name} 分数，请重新评分", status_code=502)
+            if not math.isfinite(value) or not 0 <= value <= 100:
+                raise AiServiceError(f"AI 评分 {name} 超出 0-100 范围，请重新评分", status_code=502)
+            scores[name] = float(value)
 
-        # 解析失败的兜底
+        feedback = score_data.get("feedback")
+        suggestions = score_data.get("suggestions")
+        if not isinstance(feedback, str) or not isinstance(suggestions, list):
+            raise AiServiceError("AI 评分结果缺少反馈或建议，请重新评分", status_code=502)
+
+        correctness = scores["correctness"]
+        code_style = scores["code_style"]
+        completion = scores["completion"]
+        creativity = scores["creativity"]
+        total = round(
+            correctness * 0.4 + code_style * 0.2 +
+            completion * 0.3 + creativity * 0.1
+        )
         return {
-            "total_score": 60,
-            "correctness": 60,
-            "code_style": 60,
-            "completion": 60,
-            "creativity": 60,
-            "feedback": "AI 评分解析失败。原始回复：" + content[:300],
-            "suggestions": ["请重新提交评分", "可能是代码过长或 AI 模型暂时不可用"],
+            "total_score": total,
+            "correctness": correctness,
+            "code_style": code_style,
+            "completion": completion,
+            "creativity": creativity,
+            "feedback": feedback,
+            "suggestions": suggestions,
             "tokens_used": tokens_used,
         }
 

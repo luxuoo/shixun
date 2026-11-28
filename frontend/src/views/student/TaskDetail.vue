@@ -204,6 +204,7 @@ const isAiTyping = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const submissions = ref<any[]>([])
+const rescoringId = ref<number | null>(null)
 
 function handleResize() {
   isMobile.value = window.innerWidth <= 768
@@ -229,15 +230,22 @@ const submissionColumns = [
       const map: Record<string, { label: string; type: string }> = {
         pending: { label: '待评分', type: 'warning' },
         ai_scored: { label: 'AI 已评分', type: 'success' },
+        score_failed: { label: '待重评', type: 'error' },
         reviewed: { label: '已审核', type: 'info' }
       }
       const info = map[row.status] || { label: row.status, type: 'default' }
       return h(NTag, { type: info.type as any, size: 'small' }, { default: () => info.label })
     }
   },
-  { title: 'AI评分', key: 'ai_score', width: 80, render: (row: any) => row.ai_score ? `${row.ai_score}分` : '-' },
-  { title: '老师评分', key: 'teacher_score', width: 90, render: (row: any) => row.teacher_score ? `${row.teacher_score}分` : '-' },
-  { title: '最终分数', key: 'final_score', width: 90, render: (row: any) => row.final_score ? `${row.final_score}分` : '-' }
+  { title: 'AI评分', key: 'ai_score', width: 80, render: (row: any) => row.ai_score != null ? `${row.ai_score}分` : '-' },
+  { title: '老师评分', key: 'teacher_score', width: 90, render: (row: any) => row.teacher_score != null ? `${row.teacher_score}分` : '-' },
+  { title: '最终分数', key: 'final_score', width: 90, render: (row: any) => row.final_score != null ? `${row.final_score}分` : '-' },
+  {
+    title: '操作', key: 'actions', width: 90,
+    render: (row: any) => row.status === 'score_failed'
+      ? h(NButton, { size: 'small', loading: rescoringId.value === row.id, onClick: () => rescoreSubmission(row.id) }, { default: () => '重新评分' })
+      : null
+  }
 ]
 
 function getCategoryType(category: string) {
@@ -328,11 +336,27 @@ function startPolling() {
         clearInterval(pollTimer)
         pollTimer = null
       }
-      if (latest && latest.status !== 'pending') {
+      if (latest?.status === 'score_failed') {
+        message.error('AI 评分失败，请重新提交或联系教师')
+      } else if (latest && latest.status !== 'pending') {
         message.success('AI 评分完成')
       }
     }
   }, 2000)
+}
+
+async function rescoreSubmission(id: number) {
+  rescoringId.value = id
+  try {
+    await submissionApi.rescore(id)
+    message.success('重新评分完成')
+    await loadSubmissions()
+  } catch (error: any) {
+    message.error(error?.response?.data?.detail || error?.detail || '重新评分失败，请稍后重试')
+    await loadSubmissions()
+  } finally {
+    rescoringId.value = null
+  }
 }
 
 function renderMarkdown(content: string): string {
